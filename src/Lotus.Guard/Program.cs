@@ -29,6 +29,23 @@ namespace Lotus.Guard
                     return Scan(args.Length >= 2 && args[1].ToLowerInvariant() == "--dev");
                 case "--trust-connected":
                     return TrustConnected(args.Length >= 2 && args[1].ToLowerInvariant() == "--dev");
+                case "--export":
+                case "--import":
+                    try
+                    {
+                        return PolicyFileCommands.Run(command == "--export", args);
+                    }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
+                                               ex is NotSupportedException || ex is ArgumentException)
+                    {
+                        Console.WriteLine("The file could not be used. " + ex.Message);
+                        return 1;
+                    }
+                    catch (GuardUnavailableException ex)
+                    {
+                        Console.WriteLine("LOTUS Guard is not answering. " + ex.Message);
+                        return 1;
+                    }
                 case "--release-all":
                     try
                     {
@@ -58,6 +75,14 @@ namespace Lotus.Guard
             Console.WriteLine("  LotusGuard --trust-connected");
             Console.WriteLine("                             Put every USB device that is connected right now on the");
             Console.WriteLine("                             trusted list. Setup uses this when you ask it to.");
+            Console.WriteLine("  LotusGuard --export <file> Write the policy and the trusted list to a file that is");
+            Console.WriteLine("                             encrypted with a passphrase you choose.");
+            Console.WriteLine("  LotusGuard --import <file> Put the policy from such a file in force on this computer.");
+            Console.WriteLine("                             --trusted-only takes the trusted list and leaves the");
+            Console.WriteLine("                             switches alone. --exact does not add this computer's");
+            Console.WriteLine("                             keyboards and mice. --yes does not ask before applying.");
+            Console.WriteLine("                             Both commands ask for the passphrase, or read its first");
+            Console.WriteLine("                             line from --passphrase-file <file>.");
             Console.WriteLine("  LotusGuard --release-all   Disarm LOTUS, switch every blocked device back on and lift");
             Console.WriteLine("                             read-only mode. Works in Safe Mode too, where the service");
             Console.WriteLine("                             does not run. Needs an administrator command prompt.");
@@ -135,9 +160,11 @@ namespace Lotus.Guard
                     ["serial"] = device.Serial,
                     ["builtIn"] = device.BuiltIn,
                     ["kinds"] = string.Join(", ", UsbClassifier.Labels(device.Kinds)),
+                    ["keyboardOrMouse"] = device.KeyboardOrMouse,
                     ["functions"] = string.Join(" ", device.Functions),
                     ["functionsKnown"] = device.FunctionsKnown,
                     ["described"] = device.Described,
+                    ["fingerprint"] = device.Fingerprint,
                     ["started"] = device.Started,
                     ["problem"] = device.Problem,
                     ["canDisable"] = device.Disableable,
@@ -159,6 +186,8 @@ namespace Lotus.Guard
                 ["policySource"] = source,
                 ["guard"] = guard,
                 ["lockdown"] = lockdown,
+                // What this program sees. The service makes up its own mind, and only while the rule is on.
+                ["session"] = WindowsSession.Read().ToString(),
                 ["armed"] = policy.Armed,
                 ["trusted"] = policy.Trusted.Count,
                 ["ledgerEntries"] = ledger.Count,

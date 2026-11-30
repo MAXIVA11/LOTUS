@@ -126,6 +126,7 @@ namespace Lotus.Linux.Tui
             to.AllowInput = from.AllowInput;
             to.ApproveInput = from.ApproveInput;
             to.Strict = from.Strict;
+            to.HoldWhileLocked = from.HoldWhileLocked;
         }
 
         private bool HasChanges => live != null && !draft.SettingsEqual(live.Policy);
@@ -244,7 +245,8 @@ namespace Lotus.Linux.Tui
 
         // ---------- control ----------
 
-        private const int FocusSwitch = 0, FocusStorage = 1, FocusPnp = 2, FocusInput = 3, FocusStrict = 4, FocusApply = 5;
+        private const int FocusSwitch = 0, FocusStorage = 1, FocusPnp = 2, FocusInput = 3, FocusStrict = 4, FocusHold = 5,
+            FocusApply = 6, FocusItems = 7;
 
         private bool FocusUsable(int item)
         {
@@ -254,9 +256,9 @@ namespace Lotus.Linux.Tui
 
         private void MoveFocus(int step)
         {
-            for (int i = 0; i < 6; i++)
+            for (int i = 0; i < FocusItems; i++)
             {
-                focus = (focus + step + 6) % 6;
+                focus = (focus + step + FocusItems) % FocusItems;
                 if (FocusUsable(focus)) return;
             }
         }
@@ -295,6 +297,9 @@ namespace Lotus.Linux.Tui
                     break;
                 case FocusStrict:
                     if (act || side != 0) draft.Strict = !draft.Strict;
+                    break;
+                case FocusHold:
+                    if (act || side != 0) draft.HoldWhileLocked = !draft.HoldWhileLocked;
                     break;
                 case FocusApply:
                     if (act) StartApply();
@@ -782,7 +787,7 @@ namespace Lotus.Linux.Tui
 
             // ----- strict mode -----
             int strict = rules + 9;
-            c.Fill(1, strict, w - 2, 2, Palette.Panel);
+            c.Fill(1, strict, w - 2, 3, Palette.Panel);
             DrawCheck(c, left, strict, focus == FocusStrict, draft.Strict, StrictOptionEnabled,
                 "Refuse new devices before they start");
             string strictHint = !StrictOptionEnabled ? "Applies when something is blocked or has to be approved."
@@ -792,8 +797,18 @@ namespace Lotus.Linux.Tui
                     : "The kernel holds every new device until LOTUS has looked at it. A device the policy blocks never runs.";
             c.Text(left + 4, strict + 1, Canvas.Shorten(strictHint, w - left - 8, unicode), Palette.Dim);
 
+            // ----- the rule about a locked computer, on one line to leave room on a small terminal -----
+            const string holdLabel = "Hold new devices while the computer is locked";
+            DrawCheck(c, left, strict + 2, focus == FocusHold, draft.HoldWhileLocked, true, holdLabel);
+            string holdHint = !draft.HoldWhileLocked ? "Off."
+                : live.Session == "unknown" && live.Policy.Armed && live.Policy.HoldWhileLocked
+                    ? "The login manager does not answer, so nothing is held."
+                    : "They wait until you trust them.";
+            int holdAt = left + holdLabel.Length + 7;
+            if (w - holdAt - 4 >= 12) c.Text(holdAt, strict + 2, Canvas.Shorten(holdHint, w - holdAt - 4, unicode), Palette.Dim);
+
             // ----- apply -----
-            int apply = strict + 3;
+            int apply = strict + 4;
             bool onApply = focus == FocusApply;
             bool changes = HasChanges;
             string button = "  APPLY  ";
@@ -827,6 +842,7 @@ namespace Lotus.Linux.Tui
                 : policy.Input == InputRule.Approve ? "Only trusted devices work."
                 : "Only trusted devices work, keyboards and mice included.";
             if (policy.ApproveInput) devices += " New keyboards and mice wait for approval.";
+            if (policy.HoldWhileLocked) devices += " New devices wait while locked.";
             return storage + " " + devices;
         }
 
@@ -863,7 +879,8 @@ namespace Lotus.Linux.Tui
 
         private void DrawEvent(Canvas c, int x, int y, int width, LotusEvent e)
         {
-            int color = e.Type == EventTypes.Blocked || e.Type == EventTypes.Tamper || e.Type == EventTypes.Error
+            int color = e.Type == EventTypes.Blocked || e.Type == EventTypes.Tamper || e.Type == EventTypes.Error ||
+                        e.Type == EventTypes.Lookalike
                 ? Palette.Pink
                 : e.Type == EventTypes.Warning ? Palette.Yellow : Palette.Cyan;
             c.Text(x, y, e.TimeUtc.ToLocalTime().ToString("dd MMM HH:mm:ss"), Palette.Dim);
@@ -909,7 +926,7 @@ namespace Lotus.Linux.Tui
                     case DeviceState.Blocking:
                         label = "BLOCKED";
                         color = Palette.Pink;
-                        if (status.Decision.Reason == Reason.InputWaiting)
+                        if (status.Decision.Reason == Reason.InputWaiting || status.Decision.Reason == Reason.HeldWhileLocked)
                         {
                             label = "PENDING";
                             color = Palette.Yellow;
@@ -1042,7 +1059,7 @@ namespace Lotus.Linux.Tui
             Body("The kernel has a switch for every USB device. LOTUS reads what a device says it is and switches a device the policy blocks off there. Such a device has no driver and none of its functions.");
             Body("With \"Refuse new devices before they start\" on, the kernel holds every new device until LOTUS has looked at it, so a blocked device never runs. Read-only mode marks USB disks read-only in the kernel before anything can mount them.");
             Title("WHAT IT DOES NOT DO");
-            Body("LOTUS trusts a device by what the device reports: vendor, product, serial number and functions. A device built to copy all of those from a trusted one is treated as that device.");
+            Body("LOTUS trusts a device by what the device reports about itself. A device built to copy everything a trusted one reports is treated as that device.");
             Body("Root can change the policy and can remove LOTUS. From power-on until the daemon starts, the kernel runs every device that is plugged in.");
             Title("LOTUS " + version);
             Body("Local Operational Trusted USB System. Open source under the MIT License. It comes as it is, without warranty, and you use it at your own risk.");

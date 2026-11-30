@@ -1,0 +1,13 @@
+#!/bin/sh
+# Part of the Debian package. dpkg runs it before it unpacks the files.
+set -e
+
+# dpkg tells the next script, postinst, whether an older version was set up
+# here before, and says yes after "apt remove" as well. So this note says what
+# dpkg does not: this is an installation. An installation switches the service
+# on. An update leaves the service the way the administrator has it.
+if [ "$1" = install ]; then
+    [ -d /var/lib/lotus ] || install -d -m 0700 /var/lib/lotus
+    : > /var/lib/lotus/installing
+fi
+exit 0

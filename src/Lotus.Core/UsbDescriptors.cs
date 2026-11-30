@@ -130,12 +130,28 @@ namespace Lotus.Core
 
                 int configurations = Math.Max(1, Math.Min((int)connection[21], MaxConfigurations));
                 bool any = false;
+                bool all = true;
+                var raw = new List<byte[]>();
                 for (int index = 0; index < configurations; index++)
                 {
                     byte[] descriptor = ReadConfiguration(hub, port, index);
-                    if (descriptor == null) continue;
+                    if (descriptor == null)
+                    {
+                        all = false;
+                        continue;
+                    }
                     any = true;
+                    raw.Add(descriptor);
                     ParseConfiguration(descriptor, info.Interfaces);
+                }
+                // The device descriptor sits in the answer right after the port number.
+                // A fingerprint from only some of the configurations would differ from
+                // one made when all of them answered, so then there is none.
+                if (any && all)
+                {
+                    var device = new byte[18];
+                    Array.Copy(connection, 4, device, 0, 18);
+                    info.Fingerprint = UsbFingerprint.Compute(device, raw);
                 }
                 return any ? info : null;
             }

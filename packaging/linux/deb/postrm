@@ -1,0 +1,39 @@
+#!/bin/sh
+# Part of the Debian package. dpkg runs it after the files are gone.
+#
+#   apt remove   leaves the activity log in /var/lib/lotus and nothing else
+#   apt purge    deletes that folder too
+set -e
+
+case "$1" in
+    remove)
+        # The daemon erases its store when it is asked to. This is for the
+        # case that it could not: a policy that outlives the program would
+        # be armed again by the next installation, without anyone asking.
+        rm -rf /var/lib/lotus/secure /run/lotus /var/cache/lotus
+        rm -f /var/lib/lotus/status.json /var/lib/lotus/reset.request /var/lib/lotus/installing
+        rmdir /var/lib/lotus 2>/dev/null || true
+        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            systemctl reset-failed lotus.service >/dev/null 2>&1 || true
+            if [ "$(cat /sys/module/usbcore/parameters/authorized_default 2>/dev/null)" = 2 ]; then
+                # The kernel was told to hold devices back until LOTUS has looked at them.
+                # With LOTUS gone, the next start would leave them all switched off.
+                printf '\n  !!  %s\n' "This system starts with usbcore.authorized_default=2 on the kernel command line." >&2
+                printf '      %s\n' "From the next start on, nothing switches on a USB device that is not built in," >&2
+                printf '      %s\n' "a keyboard or mouse included. Take that setting off the kernel command line" >&2
+                printf '      %s\n' "before you restart. The documentation says how:" >&2
+                printf '      %s\n\n' "https://github.com/MAXIVA11/LOTUS/blob/main/docs/linux.md" >&2
+            fi
+        fi
+        ;;
+    purge)
+        rm -rf /var/lib/lotus /var/cache/lotus /run/lotus
+        ;;
+    abort-install)
+        # The installation did not get as far as postinst. Take the note of preinst back.
+        rm -f /var/lib/lotus/installing
+        rmdir /var/lib/lotus 2>/dev/null || true
+        ;;
+esac
+exit 0

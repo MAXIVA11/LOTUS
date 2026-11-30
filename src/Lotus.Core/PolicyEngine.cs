@@ -30,6 +30,8 @@ namespace Lotus.Core
         PnpBlocked,
         /// <summary>The device is a keyboard, mouse or other input device that nobody has approved yet.</summary>
         InputWaiting,
+        /// <summary>The device was plugged in while nobody was at the computer, and nobody has decided about it yet.</summary>
+        HeldWhileLocked,
         /// <summary>Waiting for the device to list its functions.</summary>
         Identifying
     }
@@ -41,10 +43,18 @@ namespace Lotus.Core
         /// <summary>The trust entry that matched, when Reason is Trusted.</summary>
         public TrustEntry Trust;
         /// <summary>
-        /// A trust entry that names this device but no longer covers it, because the
-        /// device now has a function it did not have when it was trusted.
+        /// A trust entry that names this device but does not cover it, because the
+        /// device now has a function it did not have when it was trusted, or
+        /// because it does not look like the device that was trusted.
         /// </summary>
         public TrustEntry Outgrown;
+        /// <summary>
+        /// True when the entry in Outgrown fails on the look alone: the device
+        /// reports the name and number of a trusted device and does nothing new,
+        /// but the rest of what it reports is different. A copy made with an
+        /// attack tool looks like this.
+        /// </summary>
+        public bool Lookalike;
 
         public bool IsBlock => Verdict == Verdict.Block;
 
@@ -97,18 +107,22 @@ namespace Lotus.Core
             {
                 // An entry that records what the device did can only be checked once the
                 // device has said what it does now. Until then, wait instead of assuming.
-                if (trust.Functions.Count > 0 && !device.FunctionsKnown && seenFor < IdentifyGrace &&
-                    (storageBlocked || pnpBlocked || approveInput))
+                // The same goes for an entry that records a look, for as long as the
+                // device's descriptors have not been read.
+                bool unchecked_ = (trust.Functions.Count > 0 && !device.FunctionsKnown) ||
+                                  (trust.HasLook() && !device.IsHub && device.Fingerprint.Length == 0);
+                if (unchecked_ && seenFor < IdentifyGrace && (storageBlocked || pnpBlocked || approveInput))
                 {
                     return Decision.Pending();
                 }
                 return Decision.Allow(Reason.Trusted, trust);
             }
 
-            if (!storageBlocked && !pnpBlocked && !approveInput) return Decision.Allow(Reason.PolicyAllows);
-
-            Decision decision = Judge(policy, device, seenFor, storageBlocked, pnpBlocked);
+            Decision decision = !storageBlocked && !pnpBlocked && !approveInput
+                ? Decision.Allow(Reason.PolicyAllows)
+                : Judge(policy, device, seenFor, storageBlocked, pnpBlocked);
             decision.Outgrown = outgrown;
+            decision.Lookalike = outgrown != null && outgrown.CoversFunctions(device) && !outgrown.CoversLook(device);
             return decision;
         }
 
@@ -159,9 +173,43 @@ namespace Lotus.Core
         public static string BlockReason(Decision decision)
         {
             string rule = BlockReason(decision.Reason);
-            return decision.Outgrown == null
-                ? rule
+            if (decision.Outgrown == null) return rule;
+            return decision.Lookalike
+                ? rule + ". It reports the name and number of a trusted device, but it does not look like that device"
                 : rule + ". It is on the trusted list, but it now has a function it did not have when it was trusted";
+        }
+
+        /// <summary>
+        /// What to tell someone about a device that carries the name and number of
+        /// a trusted device and looks different.
+        /// </summary>
+        public const string LookalikeAdvice =
+            "It reports the name and number of a trusted device, but the rest of what it reports is different. " +
+            "A copy made with an attack tool looks like this. Trust it again only if you know why it changed, " +
+            "for example after a firmware update.";
+
+        /// <summary>How a log line says why a device is held. The notifier looks for these words.</summary>
+        public const string HeldPhrase = "it was plugged in while nobody was at this computer";
+
+        /// <summary>
+        /// True for a decision the rule about a locked computer can turn into a
+        /// hold: the policy lets the device work, and not because someone trusted
+        /// it, because it is part of the computer, or because the system runs from it.
+        /// </summary>
+        public static bool CanBeHeld(Policy policy, Decision decision)
+        {
+            return policy != null && policy.Armed && policy.HoldWhileLocked && decision != null &&
+                   decision.Verdict == Verdict.Allow &&
+                   (decision.Reason == Reason.PolicyAllows || decision.Reason == Reason.InputAllowed);
+        }
+
+        /// <summary>The decision for a device that is held, with what was known about it kept.</summary>
+        public static Decision Held(Decision allowed)
+        {
+            Decision held = Decision.Block(Reason.HeldWhileLocked);
+            held.Outgrown = allowed?.Outgrown;
+            held.Lookalike = allowed != null && allowed.Lookalike;
+            return held;
         }
 
         /// <summary>The rule behind a block, worded to follow "because".</summary>
@@ -173,6 +221,8 @@ namespace Lotus.Core
                     return "removable storage is blocked and this device is not trusted";
                 case Reason.InputWaiting:
                     return "it can act as a keyboard or mouse and nobody has approved it yet";
+                case Reason.HeldWhileLocked:
+                    return HeldPhrase;
                 default:
                     return "only trusted USB devices are allowed";
             }
@@ -205,23 +255,34 @@ namespace Lotus.Core
                 case Reason.InputAllowed:
                     return "Allowed because the policy keeps keyboards and mice working.";
                 case Reason.InputWaiting:
+                    if (decision.Lookalike) return "Waiting for approval. " + LookalikeAdvice;
                     if (decision.Outgrown != null)
                     {
                         return "Waiting for approval. It is on the trusted list, but it now has a function it did " +
-                               "not have when it was trusted. Remove the trust and add it again if you expect that.";
+                               "not have when it was trusted. Trust it again if you expect that.";
                     }
                     return "Waiting for approval, because " + BlockReason(decision.Reason) + ". Trust it to let it work.";
+                case Reason.HeldWhileLocked:
+                    return (decision.Lookalike ? "Waiting. " + LookalikeAdvice + " It was also plugged in while nobody was at this computer. "
+                               : "Waiting, because it was plugged in while nobody was at this computer. ") +
+                           "Trust it to let it work, or unplug it and plug it in again.";
                 case Reason.StorageBlocked:
                 case Reason.PnpBlocked:
+                    if (decision.Lookalike) return "Blocked. " + LookalikeAdvice;
                     if (decision.Outgrown != null)
                     {
                         return "Blocked. It is on the trusted list, but it now has a function it did not have " +
-                               "when it was trusted. Remove the trust and add it again if you expect that.";
+                               "when it was trusted. Trust it again if you expect that.";
                     }
                     return "Blocked because " + BlockReason(decision.Reason) + ".";
                 case Reason.Identifying:
                     return "Just plugged in. Waiting for the device to say what it is.";
                 default:
+                    if (decision.Lookalike && decision.Verdict == Verdict.Allow)
+                    {
+                        // No rule stops it, so it works. It is still worth saying that the trust does not count.
+                        return "Allowed by the policy, but not as the trusted device it names. " + LookalikeAdvice;
+                    }
                     if (policy != null && policy.Storage == StorageMode.ReadOnly)
                     {
                         return "Allowed. Removable storage is read-only.";

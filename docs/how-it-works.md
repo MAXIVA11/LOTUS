@@ -69,7 +69,7 @@ For each device, in this order:
 
 1. LOTUS is disarmed: allow.
 2. The system runs from a disk behind this device: allow.
-3. The device is on the trusted list, and does nothing it did not do when it was trusted: allow.
+3. The device is on the trusted list, does nothing it did not do when it was trusted, and looks the way it looked then: allow.
 4. It has storage and storage is set to Block: block.
 5. Keyboards and mice are set to Approve new, the device has an input function and it is not built into the computer: block, with the reason "waiting for approval".
 6. PnP devices are set to Trusted only and the device does something besides storage:
@@ -80,17 +80,56 @@ For each device, in this order:
 
 The picture shows the five checks every policy has. Step 5 of this list is the extra one for Approve new.
 
+One more check comes after this list, because it depends on the moment a device arrives: [While nobody is at the computer](#while-nobody-is-at-the-computer).
+
 ### When no keyboard or mouse works
 
 Approve new has a safety net, and the service loop is where it lives. After every pass the service looks at what it found:
 
-- An approved input device works if a USB device with an input function is running and is trusted or built in. A keyboard or mouse that is not a USB device counts too: the service asks Windows for the keyboards and mice it has, leaves out the USB ones and the ones that exist in software only, such as the keyboard Remote Desktop adds, and counts the rest. On Linux it reads the kernel's list in `/proc/bus/input/devices` the same way.
-- If none works and an input device is waiting, a clock starts. After 15 seconds without an approved one, the service puts one waiting device on the trusted list with the mark "let in". A plain keyboard or mouse is chosen before a device that is something else as well.
+- An approved input device works if a USB device that says it is a keyboard or a mouse is running and the policy lets it work. "Says it is a keyboard or a mouse" means it has an interface of the input class with the subclass a computer's firmware can use and the protocol keyboard or mouse (03/01/01 or 03/01/02). A headset with buttons and a light controller are input devices without such an interface, and they do not count. A keyboard or mouse that is not a USB device counts too: the service asks Windows for the keyboards and mice it has, leaves out the USB ones and the ones that exist in software only, such as the keyboard Remote Desktop adds, and counts the rest. On Linux it reads the kernel's list in `/proc/bus/input/devices` the same way.
+- If none works and an input device is waiting, a clock starts. After 15 seconds without an approved one, the service puts one waiting device on the trusted list with the mark "let in". A device that says it is a keyboard or a mouse is chosen first, then a plain input device before one that is something else as well.
 - As soon as an approved one works again, or the device is unplugged, or the rule is switched off, the service takes that entry off the list. Trusting the device replaces the entry with an ordinary one, which is how it is approved.
 
 The 15 seconds give the approved keyboard time to come up when the computer starts.
 
 The same function runs in the service, in the app (to show what would happen before you apply a change) and in the unit tests.
+
+### What a trusted device looks like
+
+A trust entry made from a connected device records two things besides its ID: the functions the device had, and a fingerprint of what it looked like. Both come from the device's own descriptors.
+
+The fingerprint is the first 16 bytes of a SHA-256 hash, written as `A1-` and 32 hex digits. The hash covers:
+
+| From | What goes in |
+| --- | --- |
+| The device descriptor | Class, subclass and protocol, vendor ID, product ID, the version of the product (`bcdDevice`), the three string indexes (manufacturer, product, serial number) and the number of configurations |
+| Each configuration | The number of interfaces |
+| Each input function | The interface's number, alternate setting, number of endpoints, subclass and protocol, the HID version, the country code, the type and length of the report descriptor, and each endpoint's address and kind of transfer |
+| Every other function | Its class code, once per configuration |
+
+Input functions go in with their details, because keyboards and mice are the devices worth copying and they describe themselves the same way in every port. Everything else goes in by kind only. A device that can run at more than one speed, such as a USB 3 drive, describes itself differently on a fast port than on a slow one: other packet sizes, another name for its configuration, on some drives a second way of talking to the disk. If that counted, a trusted drive would look like a stranger in the next port. The test in the virtual machine found exactly that with an earlier, wider fingerprint.
+
+Also left out are the USB version, the first packet size and the power figure. Hubs get no fingerprint, because a hub reports another protocol on a slow port.
+
+On Windows the bytes are read from the hub the device sits on, the same way its functions are read. On Linux they are in the device's `descriptors` file. An entry can hold up to 16 fingerprints. A device is covered when its fingerprint is one of them, when the entry has none, or when the device's descriptors could not be read. In the last case the service waits up to three seconds for them first.
+
+An entry without a fingerprint that records functions gets one the first time a device it covers is seen. Entries for a whole vendor, entries typed in by hand and entries for a device that was let in by the safety net are left without.
+
+A device that matches an entry by ID and by functions and fails on the fingerprint is reported once per connection under the event `lookalike`, whether or not a rule then blocks it.
+
+### While nobody is at the computer
+
+"Hold new devices while this PC is locked" is decided by the service after the list above. It applies to a device the list would allow for the reason "no rule applies" or "keyboards and mice always work". Trusted devices, built-in devices and the system disk are never held.
+
+A device is held when it arrives while nobody is at the computer and was not working the last time someone was. For that the service keeps the list of working devices from its last pass with someone there, each with its fingerprint. A device that comes back with the same ID and the same fingerprint, as devices do when a computer wakes from sleep, is not new.
+
+A held device is switched off and gets the reason "held while locked" in the ledger. It stays held after someone is back. The hold ends when the device is trusted, when it is plugged in again with someone there, when the rule is switched off, or when LOTUS is disarmed. The safety net for keyboards and mice covers held ones as well.
+
+How the service knows whether someone is there:
+
+- On Windows it asks for the session attached to the computer's own screen. Someone is there when that session is active and its lock flag says unlocked. A session over Remote Desktop is not the one at the screen.
+- On Linux it asks the login manager with `loginctl`. Someone is there when a session of the class `user` is local, has a seat, is active and does not carry the lock hint. The answer is kept for one second.
+- When neither can say, the service acts as if someone is there, and nothing is held.
 
 ## Timing
 

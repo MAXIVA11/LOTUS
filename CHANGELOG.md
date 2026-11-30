@@ -4,6 +4,27 @@ What changed in each version of LOTUS, newest first. The [releases page](https:/
 
 Version numbers follow [semantic versioning](https://semver.org): the last number is for fixes, the middle one for additions that keep everything working, the first for a change that needs something from you when you update.
 
+## 1.8.0, not released yet
+
+### Added
+
+- A trust entry made from a connected device now records what the device looks like, as a fingerprint of its descriptors. A device that reports the vendor ID, product ID and serial number of a trusted device and looks different is no longer treated as that device. It is reported under the new event number 2103, `lookalike`, and the notifier shows it. Trusting the device again adds its look to the entry. Entries from earlier versions get their fingerprint the first time their device is seen.
+- "Hold new devices while this PC is locked". A device that is plugged in while the screen is locked, or while nobody is signed in, is switched off and stays off until it is trusted or plugged in again with someone there. Trusted devices and devices that were connected before are not held. On Windows it is a box on the Control page. On Linux it is `lotus hold on` and a box in the interface.
+- The policy as a file. Export writes the policy and the trusted list to a file that is encrypted with a passphrase, and import puts such a file in force after showing what it would do. On Windows the buttons are on the Trusted page, and `LotusGuard --export` and `--import` do the same for scripts. On Linux it is `lotus export` and `lotus import`. A file from one system works on the other.
+- A Debian package for Debian and Ubuntu, `lotus-usb_<version>_amd64.deb`, next to the tar.gz archive. `sudo apt install ./lotus-usb_*_amd64.deb` installs it. A newer file updates it and keeps the policy, `apt remove` switches every blocked device back on before the program goes, and `apt purge` also deletes the activity log. On a computer with LOTUS from the archive it takes over and keeps the policy. [docs/linux.md](docs/linux.md#install) has the details. The package comes with `man lotus`.
+- A winget manifest for the Windows installer in `packaging/winget`, and `packaging/winget/new-version.ps1`, which writes it for a release. LOTUS is not in the winget catalog yet.
+- `tests/linux/deb-test.sh`, which installs, updates, removes and purges the package on a real kernel. The build runs it on every change.
+- `LotusGuard --scan` lists each device's fingerprint, whether it says it is a keyboard or a mouse, and whether someone is at the screen. `lotus status --json` has the fields `holdWhileLocked` and `session`.
+
+### Changed
+
+- Pressing Trust on a device that an entry already names, and no longer covers, now adds what changed to the entry. Before, the entry had to be removed and made again.
+- `install.sh` from the archive refuses to run on a computer where the package `lotus-usb` is installed.
+
+### Fixed
+
+- The safety net for keyboards and mice counted every working input device as something to type or click with. On a computer with a built-in light controller, or with a trusted headset that has buttons, it therefore never let a waiting keyboard in, and "Approve new" could lock someone out. Only a device that says it is a keyboard or a mouse counts now, and such a device is the first to be let in. Found while preparing the hardware test of the safety net.
+
 ## 1.7.0, 2026-11-28
 
 ### Added

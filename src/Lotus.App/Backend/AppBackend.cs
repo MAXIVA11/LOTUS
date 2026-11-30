@@ -28,6 +28,8 @@ namespace Lotus.App.Backend
         public bool Lockdown;
         /// <summary>"on", "off", "foreign" or "unsupported": whether Windows is refusing new devices for LOTUS.</summary>
         public string StrictState = "";
+        /// <summary>"present", "away" or "unknown": whether LOTUS Guard sees someone at the computer. Only known while the rule that needs it is on.</summary>
+        public string Session = "";
     }
 
     /// <summary>What came of an attempt to save.</summary>
@@ -92,6 +94,7 @@ namespace Lotus.App.Backend
                     snapshot.Policy = reply.ReadPolicy() ?? new Policy();
                     ledger = reply.ReadLedger();
                     snapshot.StrictState = Json.GetString(reply.Data, "strictState", "");
+                    snapshot.Session = Json.GetString(reply.Data, "session", "");
                 }
                 else
                 {

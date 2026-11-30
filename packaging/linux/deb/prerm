@@ -1,0 +1,95 @@
+#!/bin/sh
+# Part of the Debian package. dpkg runs it before it takes the files away.
+# On removal it does what lotus-uninstall does: every USB device is put back
+# the way the kernel would have it, while the program is still there to do it.
+set -e
+
+say() { printf '  %s\n' "$*"; }
+
+# An update keeps the daemon running until postinst restarts it with the new
+# program. Only a removal goes on from here.
+[ "$1" = remove ] || exit 0
+
+lotus=/usr/bin/lotus
+rule=/etc/udev/rules.d/99-lotus-readonly.rules
+
+# Where systemd does not run, in a container or a chroot, the daemon has never
+# run either. It has switched nothing off, and the USB devices under /sys are
+# those of the host, so nothing there is touched.
+if ! command -v systemctl >/dev/null 2>&1 || [ ! -d /run/systemd/system ]; then
+    command -v systemctl >/dev/null 2>&1 && systemctl disable lotus.service >/dev/null 2>&1 || true
+    exit 0
+fi
+
+read_only=no
+if [ -e "$rule" ]; then read_only=yes; fi
+
+released=no
+if [ -x "$lotus" ]; then
+    # The daemon knows which devices it switched off, so it is the one to
+    # switch them back on. If it is down, bring it up for this.
+    systemctl is-active --quiet lotus.service || systemctl start lotus.service >/dev/null 2>&1 || true
+    tries=0
+    while [ "$tries" -lt 10 ]; do
+        if "$lotus" status >/dev/null 2>&1; then break; fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+    # It also erases the policy, as lotus-uninstall does. The daemon ends by
+    # itself. apt keeps what is printed here in its log, so no colours.
+    if NO_COLOR=1 "$lotus" remove-data; then
+        released=yes
+    fi
+fi
+
+systemctl disable --now lotus.service >/dev/null 2>&1 || true
+
+if [ "$released" = no ]; then
+    # The daemon could not do it, so do it by hand: open every controller and
+    # switch on every USB device that is off. That may include a device some
+    # other program switched off.
+    say "The LOTUS daemon did not answer. Switching every USB device back on directly."
+    for file in /sys/bus/usb/devices/usb*/authorized_default; do
+        if [ -e "$file" ]; then
+            { echo 1 > "$file"; } 2>/dev/null || true
+        fi
+    done
+    # A hub has to be on before what is plugged into it shows up, so go over
+    # the devices until a pass finds nothing left to switch on.
+    pass=0
+    while [ "$pass" -lt 6 ]; do
+        found=no
+        for file in /sys/bus/usb/devices/*/authorized; do
+            if [ -e "$file" ] && [ "$(cat "$file" 2>/dev/null)" = 0 ]; then
+                { echo 1 > "$file"; } 2>/dev/null || true
+                found=yes
+            fi
+        done
+        [ "$found" = yes ] || break
+        pass=$((pass + 1))
+        sleep 1
+    done
+fi
+
+rm -f "$rule"
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload >/dev/null 2>&1 || true
+fi
+
+if [ "$released" = no ] && [ "$read_only" = yes ]; then
+    # Read-only mode was on. The rule is gone, but a disk that is connected
+    # keeps the mark it got. Take it off every USB disk and its partitions.
+    for disk in /sys/block/*; do
+        [ -e "$disk/ro" ] || continue
+        case "$(readlink -f "$disk")" in
+            */usb[0-9]*/*) ;;
+            *) continue ;;
+        esac
+        for part in "$disk" "$disk"/*; do
+            if [ "$(cat "$part/ro" 2>/dev/null)" = 1 ]; then
+                blockdev --setrw "/dev/$(basename "$part")" 2>/dev/null || true
+            fi
+        done
+    done
+fi
+exit 0

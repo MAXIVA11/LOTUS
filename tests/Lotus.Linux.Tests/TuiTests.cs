@@ -247,8 +247,9 @@ namespace Lotus.Linux.Tests
         public void The_two_boxes_can_only_be_reached_when_they_mean_something()
         {
             Start();
-            // With everything allowed the focus skips the box for strict mode and goes to Apply.
-            Press("down down down down enter");
+            // With everything allowed the focus skips the box for strict mode. The box for a locked
+            // computer always means something, so it comes next, and Apply after it.
+            Press("down down down down down enter");
             Assert.Contains("Nothing has changed", Screen());
 
             Start();
@@ -266,6 +267,35 @@ namespace Lotus.Linux.Tests
             Policy sent = Assert.Single(daemon.Applied);
             Assert.Equal(InputRule.Trusted, sent.Input);
             Assert.True(sent.Strict);
+        }
+
+        [Fact]
+        public void The_rule_about_a_locked_computer_is_a_box_of_its_own()
+        {
+            Start();
+            string before = Screen();
+            Assert.Contains("[ ] Hold new devices while the computer is locked", before);
+            Assert.Contains("Off.", before);
+
+            Press("down down down down space");
+            string screen = Screen();
+            Assert.Contains("[■] Hold new devices while the computer is locked", screen);
+            Assert.Contains("They wait until you trust them.", screen);
+            Assert.Contains("Your settings are saved once you apply", screen);
+
+            Press("a enter");
+            Policy sent = Assert.Single(daemon.Applied);
+            Assert.True(sent.HoldWhileLocked);
+            Assert.False(sent.Strict);
+        }
+
+        [Fact]
+        public void The_screen_still_fits_the_smallest_terminal_with_the_extra_box()
+        {
+            Start();
+            string small = Screen(TuiApp.MinWidth, TuiApp.MinHeight);
+            Assert.Contains("Hold new devices while the computer is locked", small);
+            Assert.Contains("APPLY", small);
         }
 
         [Fact]

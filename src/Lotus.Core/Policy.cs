@@ -63,6 +63,18 @@ namespace Lotus.Core
         /// </summary>
         public List<string> Functions = new List<string>();
         /// <summary>
+        /// What the device looked like when it was trusted (see UsbFingerprint).
+        /// A device that reports the name and number of this entry and looks
+        /// different is not covered: that is what a copy made with an attack tool
+        /// looks like. More than one value means the entry was given again for a
+        /// device that looked different, for example a second unit of a model or
+        /// the same device after a firmware update. Empty means the entry was made
+        /// without this information and covers any look.
+        /// </summary>
+        public List<string> Looks = new List<string>();
+        /// <summary>Far more looks than one entry ever has. Keeps a made-up policy small.</summary>
+        public const int MaxLooks = 16;
+        /// <summary>
         /// When the trust ends, or null for trust without an end. From that moment
         /// the entry counts for nothing, and the service takes it off the list.
         /// </summary>
@@ -325,8 +337,17 @@ namespace Lotus.Core
             return true;
         }
 
-        /// <summary>True when the device does nothing beyond what it did when it was trusted.</summary>
+        /// <summary>
+        /// True when the device does nothing beyond what it did when it was
+        /// trusted, and looks the way it looked then.
+        /// </summary>
         public bool Covers(UsbDevice device)
+        {
+            return CoversFunctions(device) && CoversLook(device);
+        }
+
+        /// <summary>True when the device does nothing beyond what it did when it was trusted.</summary>
+        public bool CoversFunctions(UsbDevice device)
         {
             if (Functions.Count == 0 || device == null || !device.FunctionsKnown) return true;
             foreach (string function in device.Functions)
@@ -334,6 +355,70 @@ namespace Lotus.Core
                 if (!Functions.Contains(function)) return false;
             }
             return true;
+        }
+
+        /// <summary>
+        /// True when the device looks the way it looked when it was trusted. An
+        /// entry without a look covers any, and so does a device whose descriptors
+        /// could not be read: there is nothing to compare then, and name, number
+        /// and functions decide as they did before LOTUS knew about looks.
+        /// </summary>
+        public bool CoversLook(UsbDevice device)
+        {
+            if (device == null || !UsbFingerprint.IsKnownForm(device.Fingerprint)) return true;
+            bool comparable = false;
+            foreach (string look in Looks)
+            {
+                if (look == device.Fingerprint) return true;
+                if (UsbFingerprint.IsKnownForm(look)) comparable = true;
+            }
+            return !comparable;
+        }
+
+        /// <summary>True when this entry records a look that this version can compare.</summary>
+        public bool HasLook()
+        {
+            foreach (string look in Looks)
+            {
+                if (UsbFingerprint.IsKnownForm(look)) return true;
+            }
+            return false;
+        }
+
+        /// <summary>True when this entry records functions and has no look yet that this version can compare.</summary>
+        public bool WantsLook()
+        {
+            return !LetIn && Kind != TrustKind.Vendor && Functions.Count > 0 && !HasLook();
+        }
+
+        /// <summary>
+        /// Takes over what another entry for the same device records and this one
+        /// does not: functions, and looks. True when anything was added.
+        /// </summary>
+        public bool Absorb(TrustEntry other)
+        {
+            if (other == null) return false;
+            bool changed = false;
+            // An entry without functions covers every function already. Adding some would narrow it.
+            if (Functions.Count > 0)
+            {
+                foreach (string function in other.Functions)
+                {
+                    if (Functions.Contains(function) || Functions.Count >= 64) continue;
+                    Functions.Add(function);
+                    changed = true;
+                }
+            }
+            if (Looks.Count > 0)
+            {
+                foreach (string look in other.Looks)
+                {
+                    if (Looks.Contains(look) || Looks.Count >= MaxLooks) continue;
+                    Looks.Add(look);
+                    changed = true;
+                }
+            }
+            return changed;
         }
 
         public static TrustEntry ForDevice(UsbDevice device)
@@ -344,7 +429,8 @@ namespace Lotus.Core
                 Id = Policy.NormalizeId(device.InstanceId),
                 Name = TextSafety.Clean(device.Name),
                 AddedUtc = DateTime.UtcNow,
-                Functions = PinFor(device)
+                Functions = PinFor(device),
+                Looks = LookFor(device)
             };
         }
 
@@ -356,13 +442,22 @@ namespace Lotus.Core
                 Id = Policy.NormalizeId(device.ModelId),
                 Name = TextSafety.Clean(device.Name),
                 AddedUtc = DateTime.UtcNow,
-                Functions = PinFor(device)
+                Functions = PinFor(device),
+                Looks = LookFor(device)
             };
         }
 
         private static List<string> PinFor(UsbDevice device)
         {
             return device.FunctionsKnown ? new List<string>(device.Functions) : new List<string>();
+        }
+
+        private static List<string> LookFor(UsbDevice device)
+        {
+            // A look without the functions it belongs to would be half a record.
+            return device.FunctionsKnown && UsbFingerprint.IsKnownForm(device.Fingerprint)
+                ? new List<string> { device.Fingerprint }
+                : new List<string>();
         }
     }
 
@@ -412,6 +507,13 @@ namespace Lotus.Core
         /// allows are let through one by one. Off unless someone chooses it.
         /// </summary>
         public bool Strict;
+        /// <summary>
+        /// A device that is plugged in while nobody is at the computer, because
+        /// the screen is locked or nobody is signed in, stays off until someone
+        /// trusts it or plugs it in again while they are there. Trusted devices
+        /// are not held, and neither is anything that was connected before.
+        /// </summary>
+        public bool HoldWhileLocked;
         public List<TrustEntry> Trusted = new List<TrustEntry>();
 
         public static string NormalizeId(string id)
@@ -427,7 +529,8 @@ namespace Lotus.Core
 
         /// <param name="outgrown">
         /// Set when an entry names this device but the device now has a function it
-        /// did not have when it was trusted. Such an entry does not count.
+        /// did not have when it was trusted, or does not look like the device that
+        /// was trusted. Such an entry does not count.
         /// </param>
         public TrustEntry FindTrust(UsbDevice device, out TrustEntry outgrown)
         {
@@ -452,7 +555,10 @@ namespace Lotus.Core
         /// <summary>
         /// Adds a trust entry unless an identical one is already there. An entry
         /// the service made for a device it let in without approval gives way to
-        /// one a person makes: that is how such a device is approved.
+        /// one a person makes: that is how such a device is approved. An entry
+        /// that is there already takes over the functions and the look the new
+        /// one records: that is how a device is trusted again after it changed.
+        /// Returns true when the list changed.
         /// </summary>
         public bool AddTrust(TrustEntry entry)
         {
@@ -462,7 +568,8 @@ namespace Lotus.Core
             {
                 TrustEntry existing = Trusted[i];
                 if (existing.Kind != entry.Kind || existing.Id != entry.Id) continue;
-                if (!existing.LetIn || entry.LetIn) return false;
+                if (existing.LetIn == entry.LetIn) return !entry.LetIn && existing.Absorb(entry);
+                if (!existing.LetIn) return false;
                 Trusted[i] = entry;
                 return true;
             }
@@ -500,7 +607,7 @@ namespace Lotus.Core
         {
             return other != null && Armed == other.Armed && Storage == other.Storage &&
                    Pnp == other.Pnp && AllowInput == other.AllowInput && ApproveInput == other.ApproveInput &&
-                   Strict == other.Strict;
+                   Strict == other.Strict && HoldWhileLocked == other.HoldWhileLocked;
         }
 
         public Policy Clone()
@@ -513,7 +620,8 @@ namespace Lotus.Core
                 Pnp = Pnp,
                 AllowInput = AllowInput,
                 ApproveInput = ApproveInput,
-                Strict = Strict
+                Strict = Strict,
+                HoldWhileLocked = HoldWhileLocked
             };
             foreach (TrustEntry entry in Trusted)
             {
@@ -524,6 +632,7 @@ namespace Lotus.Core
                     Name = entry.Name,
                     AddedUtc = entry.AddedUtc,
                     Functions = new List<string>(entry.Functions),
+                    Looks = new List<string>(entry.Looks),
                     UntilUtc = entry.UntilUtc,
                     LetIn = entry.LetIn
                 });
@@ -546,6 +655,7 @@ namespace Lotus.Core
                     ["added"] = Json.FormatTime(entry.AddedUtc),
                     ["functions"] = new List<object>(entry.Functions)
                 };
+                if (entry.Looks.Count > 0) item["looks"] = new List<object>(entry.Looks);
                 if (entry.UntilUtc.HasValue) item["until"] = Json.FormatTime(entry.UntilUtc.Value);
                 if (entry.LetIn) item["letIn"] = true;
                 trusted.Add(item);
@@ -561,6 +671,7 @@ namespace Lotus.Core
                 ["allowInput"] = AllowInput && !ApproveInput,
                 ["approveInput"] = ApproveInput,
                 ["strict"] = Strict,
+                ["holdWhileLocked"] = HoldWhileLocked,
                 ["trusted"] = trusted
             };
             return Json.Write(root);
@@ -589,6 +700,7 @@ namespace Lotus.Core
             if (policy.ApproveInput) policy.AllowInput = false;
             // Off unless the policy says otherwise, like in a new policy.
             policy.Strict = RequireBool(root, "strict", false);
+            policy.HoldWhileLocked = RequireBool(root, "holdWhileLocked", false);
 
             string storage = Json.GetString(root, "storage", "allow");
             switch (storage.ToLowerInvariant())
@@ -642,6 +754,15 @@ namespace Lotus.Core
                         entry.Functions.Count < 64 && !entry.Functions.Contains(code.ToUpperInvariant()))
                     {
                         entry.Functions.Add(code.ToUpperInvariant());
+                    }
+                }
+                foreach (object look in Json.GetList(obj, "looks"))
+                {
+                    // A value this version did not make is kept as it is, for the version that did.
+                    if (look is string value && value.Length > 0 && value.Length <= 80 &&
+                        entry.Looks.Count < TrustEntry.MaxLooks && !entry.Looks.Contains(value))
+                    {
+                        entry.Looks.Add(TextSafety.Clean(value, 80));
                     }
                 }
                 if (policy.Trusted.Count >= MaxTrusted)

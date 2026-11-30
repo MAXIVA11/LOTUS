@@ -26,6 +26,12 @@ namespace Lotus.Linux
         private static string termText;
         /// <summary>With "lotus input approve": do not put the keyboards and mice that are connected on the trusted list.</summary>
         private static bool noTrust;
+        /// <summary>With "lotus import": take the trusted list from the file and leave the switches alone.</summary>
+        private static bool trustedOnly;
+        /// <summary>With "lotus import": do not add this computer's keyboards and mice to the trusted list.</summary>
+        private static bool exact;
+        /// <summary>A file whose first line is the passphrase, for "lotus export" and "lotus import" in a script.</summary>
+        private static string passphraseFile;
 
         private static int Main(string[] args)
         {
@@ -50,6 +56,9 @@ namespace Lotus.Linux
                     case "-y": yes = true; break;
                     case "--name" when i + 1 < args.Length: entryName = args[++i]; break;
                     case "--no-trust": noTrust = true; break;
+                    case "--trusted-only": trustedOnly = true; break;
+                    case "--exact": exact = true; break;
+                    case "--passphrase-file" when i + 1 < args.Length: passphraseFile = args[++i]; break;
                     case "--for" when i + 1 < args.Length:
                     case "--until" when i + 1 < args.Length:
                         termText = args[++i];
@@ -78,10 +87,15 @@ namespace Lotus.Linux
                     case "strict": return SetSwitch(Argument(rest, 1), (p, on) => p.Strict = on,
                         "New devices the policy blocks are not switched on at all.",
                         "New devices the policy blocks are switched off right after they start.");
+                    case "hold": return SetSwitch(Argument(rest, 1), (p, on) => p.HoldWhileLocked = on,
+                        "A device plugged in while nobody is at this computer stays off until you trust it or plug it in again.",
+                        "A device plugged in while nobody is at this computer works like at any other time.");
                     case "trust": return Trust(rest);
                     case "trusted": return TrustedList();
                     case "untrust": return Untrust(Argument(rest, 1));
                     case "log": return ShowLog(Argument(rest, 1));
+                    case "export": return ExportPolicy(Argument(rest, 1));
+                    case "import": return ImportPolicy(Argument(rest, 1));
                     case "release-all": return ReleaseAll();
                     case "remove-data": return RemoveData();
                     case "locked": return Read().Lockdown ? 0 : 1; // for the installer
@@ -243,6 +257,8 @@ namespace Lotus.Linux
             public Ledger Ledger;
             public bool Lockdown;
             public string Strict;
+            /// <summary>"present", "away" or "unknown": whether the daemon sees someone at the computer.</summary>
+            public string Session;
             public List<DeviceStatus> Devices = new List<DeviceStatus>();
         }
 
@@ -260,7 +276,8 @@ namespace Lotus.Linux
                 Policy = reply.ReadPolicy() ?? new Policy(),
                 Ledger = reply.ReadLedger(),
                 Lockdown = reply.Lockdown,
-                Strict = Json.GetString(reply.Data, "strictState", "")
+                Strict = Json.GetString(reply.Data, "strictState", ""),
+                Session = Json.GetString(reply.Data, "session", "")
             };
             if (state.Lockdown) state.Policy = GuardWorker.LockdownPolicy();
             var backend = new LinuxDeviceBackend(sysfsRoot)
@@ -300,6 +317,13 @@ namespace Lotus.Linux
             Ui.Line("KEYBOARDS AND MICE", state.Policy.Input == InputRule.Always ? "ALWAYS WORK"
                 : state.Policy.Input == InputRule.Approve ? "NEW ONES WAIT FOR APPROVAL" : "NEED TRUST", Ui.Text);
             Ui.Line("NEW DEVICES", StrictText(state), Ui.Text);
+            if (state.Policy.HoldWhileLocked)
+            {
+                Ui.Line("WHILE LOCKED", !state.Policy.Armed ? "NEW DEVICES WAIT, WHEN ARMED"
+                    : state.Session == "unknown" ? "NEW DEVICES WOULD WAIT, BUT THE LOGIN MANAGER DOES NOT ANSWER"
+                    : state.Session == "away" ? "NEW DEVICES WAIT (NOBODY IS AT THE SCREEN NOW)"
+                    : "NEW DEVICES WAIT", Ui.Text);
+            }
             if (KernelHoldsAtStart())
             {
                 // The kernel was started with usbcore.authorized_default=2.
@@ -354,6 +378,8 @@ namespace Lotus.Linux
             report["input"] = state.Policy.Input == InputRule.Always ? "always"
                 : state.Policy.Input == InputRule.Approve ? "approve" : "trusted";
             report["strict"] = state.Policy.Strict;
+            report["holdWhileLocked"] = state.Policy.HoldWhileLocked;
+            report["session"] = state.Session;
             report["strictState"] = state.Strict;
             report["trusted"] = state.Policy.Trusted.Count(entry => !entry.IsOver(now));
             report["trustedWithEnd"] = state.Policy.Trusted.Count(entry => entry.UntilUtc.HasValue && !entry.IsOver(now));
@@ -400,7 +426,7 @@ namespace Lotus.Linux
                     case DeviceState.Blocking:
                         label = "BLOCKED";
                         colour = Ui.Pink;
-                        if (status.Decision.Reason == Reason.InputWaiting)
+                        if (status.Decision.Reason == Reason.InputWaiting || status.Decision.Reason == Reason.HeldWhileLocked)
                         {
                             label = "PENDING";
                             colour = Ui.Yellow;
@@ -889,6 +915,159 @@ namespace Lotus.Linux
             }, "Removed from the trusted list.");
         }
 
+        // ================= the policy as a file =================
+
+        /// <summary>
+        /// "lotus export": the policy and the trusted list in a file that is
+        /// encrypted with a passphrase, for a second computer or for safekeeping.
+        /// </summary>
+        private static int ExportPolicy(string path)
+        {
+            if (path == null)
+            {
+                Ui.Error("Name the file: lotus export <file>");
+                return 2;
+            }
+            State state = Read();
+            if (state.Lockdown)
+            {
+                Ui.Error("LOTUS is locked down because its policy store was damaged. Run the LOTUS installer again to reset it.");
+                return 1;
+            }
+            try
+            {
+                string passphrase;
+                if (passphraseFile != null)
+                {
+                    passphrase = PassphrasePrompt.FromFile(passphraseFile);
+                }
+                else
+                {
+                    passphrase = PassphrasePrompt.Read("  Passphrase for the file: ");
+                    // Typed blind, so it is asked for twice. A typing mistake would lock the file for good.
+                    if (!Console.IsInputRedirected && passphrase != PassphrasePrompt.Read("  The same passphrase again: "))
+                    {
+                        Ui.Error("The two passphrases are not the same. Nothing was written.");
+                        return 2;
+                    }
+                }
+                string problem = PolicyFile.CheckPassphrase(passphrase);
+                if (problem != null)
+                {
+                    Ui.Error(problem + " Nothing was written.");
+                    return 2;
+                }
+
+                DateTime now = DateTime.UtcNow;
+                byte[] file = PolicyFile.Seal(state.Policy, passphrase, now);
+                var options = new FileStreamOptions { Mode = FileMode.Create, Access = FileAccess.Write };
+                // Readable by its owner only, like everything else LOTUS writes.
+                if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                using (var stream = new FileStream(path, options)) stream.Write(file, 0, file.Length);
+
+                int entries = PolicyFile.ForExport(state.Policy, now).Trusted.Count;
+                Ui.Ok("The policy was written to " + Path.GetFullPath(path) + ".");
+                Ui.Note(entries == 1 ? "It holds one trusted entry." : "It holds " + entries + " trusted entries.");
+                Ui.Note("Keep the passphrase. Without it the file cannot be opened.");
+                return 0;
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
+                                       ex is NotSupportedException || ex is ArgumentException)
+            {
+                Ui.Error("The file could not be used. " + ex.Message);
+                return 1;
+            }
+        }
+
+        /// <summary>
+        /// "lotus import": puts the policy from such a file in force. It says
+        /// first what that does on this computer and asks, unless --yes is given.
+        /// </summary>
+        private static int ImportPolicy(string path)
+        {
+            if (path == null)
+            {
+                Ui.Error("Name the file: lotus import <file>");
+                return 2;
+            }
+            PolicyFileContent file;
+            try
+            {
+                var info = new FileInfo(path);
+                if (!info.Exists)
+                {
+                    Ui.Error("There is no file " + info.FullName + ".");
+                    return 1;
+                }
+                if (info.Length > PolicyFile.MaxFileBytes)
+                {
+                    Ui.Error("The file is far too large to be a LOTUS policy file.");
+                    return 1;
+                }
+                byte[] bytes = File.ReadAllBytes(path);
+                if (!PolicyFile.LooksLikePolicyFile(bytes))
+                {
+                    Ui.Error("This is not a LOTUS policy file.");
+                    return 1;
+                }
+                string passphrase = passphraseFile != null
+                    ? PassphrasePrompt.FromFile(passphraseFile)
+                    : PassphrasePrompt.Read("  Passphrase of the file: ");
+                file = PolicyFile.Open(bytes, passphrase ?? "");
+            }
+            catch (FormatException ex)
+            {
+                Ui.Error(ex.Message);
+                return 1;
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
+                                       ex is NotSupportedException || ex is ArgumentException)
+            {
+                Ui.Error("The file could not be used. " + ex.Message);
+                return 1;
+            }
+
+            State state = Read();
+            if (state.Lockdown)
+            {
+                Ui.Error("LOTUS is locked down because its policy store was damaged. Run the LOTUS installer again to reset it.");
+                return 1;
+            }
+            ImportPlan plan = PolicyImport.Plan(state.Policy, file.Policy, trustedOnly, !exact,
+                state.Devices.Select(d => d.Device));
+            foreach (string line in PolicyImport.Describe(plan, file, trustedOnly)) Ui.Note(line);
+            if (!plan.Changes) return 0;
+
+            if (plan.KeptWorking.Count > 0)
+            {
+                Ui.Note(plan.KeptWorking.Count == 1
+                    ? "This keyboard or mouse works right now. It is put on the trusted list, so it keeps working:"
+                    : "These keyboards and mice work right now. They are put on the trusted list, so they keep working:");
+                foreach (TrustEntry entry in plan.KeptWorking)
+                {
+                    Console.WriteLine("     " + Ui.Paint(Shorten(entry.Name, 40).PadRight(40), Ui.Text) + "  " +
+                                      Ui.Paint(KindText(entry.Kind), Ui.Dim));
+                }
+            }
+            if (plan.SwitchedOff.Count > 0)
+            {
+                Ui.Warn(plan.SwitchedOff.Count == 1
+                    ? "This switches off a device that works right now:"
+                    : "This switches off " + plan.SwitchedOff.Count + " devices that work right now:");
+                foreach (UsbDevice device in plan.SwitchedOff)
+                {
+                    Console.WriteLine("     " + Ui.Paint(Shorten(device.Name, 40), Ui.Text) + "  " +
+                                      Ui.Paint(string.Join(", ", UsbClassifier.Labels(device.Kinds)), Ui.Dim));
+                }
+                if (exact && plan.SwitchedOff.Any(d => (d.Kinds & DeviceKinds.Input) != 0))
+                {
+                    Ui.Warn("One of them is a keyboard or a mouse. Without --exact it would be kept working.");
+                }
+            }
+            if (!Confirm()) return 3;
+            return Apply(plan.Next, "The policy from the file is in force.");
+        }
+
         private static int ReleaseAll()
         {
             return Change(p => p.Armed = false, "LOTUS is disarmed. Every blocked device is switched back on.");
@@ -930,6 +1109,9 @@ namespace Lotus.Linux
                                   work now are trusted (--no-trust leaves them out). off, they
                                   need trust like any other device under ""usb trusted"".
   lotus strict on|off             Refuse new blocked devices before they start. Off unless you turn it on.
+  lotus hold on|off               Hold a device that is plugged in while nobody is at the computer:
+                                  the screen is locked, or nobody is signed in at it. It stays off
+                                  until you trust it or plug it in again. Off unless you turn it on.
   lotus arm                       Start enforcing the rules.
   lotus disarm                    Stop enforcing. Nothing is blocked.
 
@@ -946,6 +1128,15 @@ namespace Lotus.Linux
                                   end. ""--for never"" takes the end away.
   lotus trusted                   The trusted list.
   lotus untrust <number|id>       Take a device, a model or a vendor off the trusted list.
+
+  lotus export <file>             Write the policy and the trusted list to a file that is
+                                  encrypted with a passphrase you choose.
+  lotus import <file>             Put the policy from such a file in force here. It says what
+                                  that does first and asks. The keyboards and mice that work
+                                  now are kept working (--exact leaves the file as it is).
+                                  --trusted-only takes the trusted list and leaves the
+                                  switches alone. --passphrase-file <file> reads the
+                                  passphrase from the first line of a file, for scripts.
 
   lotus release-all               Disarm and switch every blocked device back on.
 

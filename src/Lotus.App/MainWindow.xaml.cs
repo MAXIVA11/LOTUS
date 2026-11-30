@@ -109,6 +109,15 @@ namespace Lotus.App
 
         private void OnPreviewKeyDown(object sender, KeyEventArgs e)
         {
+            if (FileOverlay.Visibility == Visibility.Visible)
+            {
+                if (e.Key == Key.Escape)
+                {
+                    CloseFileOverlay(false);
+                    e.Handled = true;
+                }
+                return;
+            }
             if (Overlay.Visibility != Visibility.Visible) return;
             if (e.Key == Key.Escape)
             {
@@ -313,6 +322,235 @@ namespace Lotus.App
             ConfirmRequest confirm = vm.PlanUntrust(kind, id, out Policy next);
             if (confirm != null && !await Confirm(confirm)) return false;
             return await Save(next, false);
+        }
+
+        // ---------- the policy as a file ----------
+
+        private TaskCompletionSource<bool> fileResult;
+        /// <summary>Looks at what was typed when the dialog is confirmed. Returns what is wrong with it, or null.</summary>
+        private Func<string, Task<string>> fileCheck;
+        private bool fileBusy;
+
+        private async void OnExportPolicy(object sender, RoutedEventArgs e)
+        {
+            string blocked = vm.WhyNoPolicyFile();
+            if (blocked != null)
+            {
+                ShowMessage("EXPORT POLICY", blocked);
+                return;
+            }
+            string passphrase = null;
+            bool entered = await AskPassphrase(true, typed =>
+            {
+                string problem = PolicyFile.CheckPassphrase(typed);
+                if (problem == null && typed != FilePassAgain.Password) problem = "The two passphrases are not the same.";
+                if (problem == null) passphrase = typed;
+                return Task.FromResult(problem);
+            });
+            if (!entered) return;
+
+            string path = PickPolicyFile(true);
+            if (path == null) return;
+            Policy policy = vm.LivePolicy();
+            try
+            {
+                DateTime now = DateTime.UtcNow;
+                await Task.Run(() => System.IO.File.WriteAllBytes(path, PolicyFile.Seal(policy, passphrase, now)));
+            }
+            catch (Exception ex) when (ex is System.IO.IOException || ex is UnauthorizedAccessException ||
+                                       ex is NotSupportedException || ex is ArgumentException)
+            {
+                ShowMessage("THE POLICY WAS NOT EXPORTED", ex.Message);
+                return;
+            }
+            ShowMessage("POLICY EXPORTED", "The policy and the trusted list are in " + path +
+                                           ".\nKeep the passphrase. Without it the file cannot be opened.");
+        }
+
+        private async void OnImportPolicy(object sender, RoutedEventArgs e)
+        {
+            string blocked = vm.WhyNoPolicyFile();
+            if (blocked != null)
+            {
+                ShowMessage("IMPORT POLICY", blocked);
+                return;
+            }
+            string path = PickPolicyFile(false);
+            if (path == null) return;
+
+            byte[] bytes;
+            try
+            {
+                if (new System.IO.FileInfo(path).Length > PolicyFile.MaxFileBytes)
+                {
+                    ShowMessage("IMPORT POLICY", "The file is far too large to be a LOTUS policy file.");
+                    return;
+                }
+                bytes = System.IO.File.ReadAllBytes(path);
+            }
+            catch (Exception ex) when (ex is System.IO.IOException || ex is UnauthorizedAccessException ||
+                                       ex is NotSupportedException || ex is ArgumentException)
+            {
+                ShowMessage("THE FILE COULD NOT BE READ", ex.Message);
+                return;
+            }
+            if (!PolicyFile.LooksLikePolicyFile(bytes))
+            {
+                ShowMessage("IMPORT POLICY", "This is not a LOTUS policy file.");
+                return;
+            }
+
+            PolicyFileContent content = null;
+            bool opened = await AskPassphrase(false, async typed =>
+            {
+                try
+                {
+                    content = await Task.Run(() => PolicyFile.Open(bytes, typed));
+                    return null;
+                }
+                catch (FormatException ex)
+                {
+                    return ex.Message;
+                }
+            });
+            if (!opened || content == null) return;
+
+            bool trustedOnly = FileTrustedOnly.IsChecked == true;
+            ImportPlan plan = vm.PlanImport(content, trustedOnly, FileKeepInput.IsChecked == true);
+            ConfirmRequest confirm = vm.ConfirmImport(plan, content, trustedOnly);
+            if (!await Confirm(confirm) || !plan.Changes) return;
+            await Save(plan.Next, true);
+        }
+
+        /// <summary>
+        /// Asks where the file is, or where it should go. Null when the person
+        /// backed out. The demo can be told the place in advance, so that it can
+        /// be driven without a file dialog.
+        /// </summary>
+        private string PickPolicyFile(bool save)
+        {
+            if (backend.IsDemo)
+            {
+                string preset = Environment.GetEnvironmentVariable("LOTUS_DEMO_POLICY_FILE");
+                if (!string.IsNullOrEmpty(preset)) return preset;
+            }
+            string filter = "LOTUS policy file|*" + PolicyFile.Extension + "|All files|*.*";
+            Microsoft.Win32.FileDialog dialog = save
+                ? (Microsoft.Win32.FileDialog)new Microsoft.Win32.SaveFileDialog
+                {
+                    Title = "Export the LOTUS policy",
+                    FileName = "lotus-policy" + PolicyFile.Extension,
+                    OverwritePrompt = true
+                }
+                : new Microsoft.Win32.OpenFileDialog { Title = "Import a LOTUS policy", CheckFileExists = true };
+            dialog.Filter = filter;
+            dialog.DefaultExt = PolicyFile.Extension;
+            dialog.AddExtension = true;
+            return dialog.ShowDialog(this) == true ? dialog.FileName : null;
+        }
+
+        /// <summary>Shows the passphrase dialog. True once the check accepted what was typed.</summary>
+        private Task<bool> AskPassphrase(bool export, Func<string, Task<string>> check)
+        {
+            fileResult?.TrySetResult(false);
+            fileResult = new TaskCompletionSource<bool>();
+            fileCheck = check;
+            FillFileOverlay(export);
+            Body.IsEnabled = false;
+            FileOverlay.Visibility = Visibility.Visible;
+            FilePass.Focus();
+            return fileResult.Task;
+        }
+
+        /// <summary>Fills in the passphrase dialog without waiting for an answer. Also used for screenshots.</summary>
+        public void FillFileOverlay(bool export)
+        {
+            FilePass.Clear();
+            FilePassAgain.Clear();
+            FileTitle.Text = export ? "EXPORT POLICY" : "IMPORT POLICY";
+            FileIntro.Text = export
+                ? "The policy and the trusted list go into one file, encrypted with a passphrase you choose. " +
+                  "Use it to set up a second computer, or keep it as a copy."
+                : "Enter the passphrase this file was exported with. You see what the import changes before anything is applied.";
+            FileAgainPanel.Visibility = Visible(export);
+            FileChoices.Visibility = Visible(!export);
+            FileKeepInput.IsChecked = true;
+            FileTrustedOnly.IsChecked = false;
+            FileConfirm.Content = export ? "EXPORT" : "OPEN";
+            ShowFileHint(null);
+        }
+
+        public void ShowFileOverlayForScreenshot(bool export)
+        {
+            FillFileOverlay(export);
+            FileOverlay.Visibility = Visibility.Visible;
+        }
+
+        public void HideFileOverlay()
+        {
+            CloseFileOverlay(false);
+        }
+
+        private void ShowFileHint(string problem)
+        {
+            FileHint.Text = problem ?? (FileAgainPanel.Visibility == Visibility.Visible
+                ? "At least " + PolicyFile.MinPassphrase + " characters. LOTUS does not keep the passphrase, and a file cannot be opened without it."
+                : "");
+            FileHint.Foreground = (System.Windows.Media.Brush)FindResource(problem == null ? "B.Dim" : "B.Pink");
+            FileHint.Visibility = Visible(FileHint.Text.Length > 0);
+        }
+
+        private void OnFileTyped(object sender, RoutedEventArgs e)
+        {
+            if (!fileBusy) ShowFileHint(null);
+        }
+
+        private void OnFileKey(object sender, KeyEventArgs e)
+        {
+            if (e.Key != Key.Enter) return;
+            e.Handled = true;
+            OnFileConfirm(sender, null);
+        }
+
+        private async void OnFileConfirm(object sender, RoutedEventArgs e)
+        {
+            if (fileBusy || fileCheck == null) return;
+            fileBusy = true;
+            FileConfirm.IsEnabled = false;
+            try
+            {
+                // Opening a file takes a moment on purpose: the key is made slowly, so that guessing is slow too.
+                string problem = await fileCheck(FilePass.Password);
+                if (problem != null)
+                {
+                    ShowFileHint(problem);
+                    FilePass.Focus();
+                    return;
+                }
+            }
+            finally
+            {
+                fileBusy = false;
+                FileConfirm.IsEnabled = true;
+            }
+            CloseFileOverlay(true);
+        }
+
+        private void OnFileCancel(object sender, RoutedEventArgs e)
+        {
+            CloseFileOverlay(false);
+        }
+
+        private void CloseFileOverlay(bool result)
+        {
+            FileOverlay.Visibility = Visibility.Collapsed;
+            FilePass.Clear();
+            FilePassAgain.Clear();
+            Body.IsEnabled = true;
+            fileCheck = null;
+            TaskCompletionSource<bool> pending = fileResult;
+            fileResult = null;
+            pending?.TrySetResult(result);
         }
 
         private void OnDemoPlug(object sender, RoutedEventArgs e)

@@ -1,0 +1,54 @@
+.TH LOTUS 8 "@DATE@" "LOTUS @VERSION@" "System administration"
+.SH NAME
+lotus \- control which USB devices may work on this computer
+.SH SYNOPSIS
+.B lotus
+.RI [ command ]
+.RI [ options ]
+.SH DESCRIPTION
+LOTUS decides which USB devices are allowed to work.
+USB drives, card readers, cameras and phones can be allowed, made read-only or blocked.
+Every other USB device can be allowed or limited to a list of trusted devices.
+.PP
+The program is a daemon and a command in one.
+systemd runs
+.B lotus daemon
+as the service
+.BR lotus.service .
+Every other command talks to that daemon and needs root.
+Run on its own at a terminal,
+.B lotus
+opens an interactive interface.
+In a script or a pipe it prints the status.
+.PP
+After installation LOTUS is disarmed and blocks nothing.
+It starts enforcing when the rules are chosen and
+.B lotus arm
+is run.
+.SH COMMANDS
+This is what
+.B lotus help
+prints.
+.PP
+.nf
+@COMMANDS@
+.fi
+.SH FILES
+.TP
+.I /var/lib/lotus/secure
+The policy, the trusted list and the list of devices LOTUS switched off, encrypted.
+.TP
+.I /var/lib/lotus/events.jsonl
+The activity log.
+.TP
+.I /run/lotus/control.sock
+The socket the command talks to the daemon on.
+.TP
+.I /etc/udev/rules.d/99\-lotus\-readonly.rules
+The rule that marks USB disks read-only. It is there while read-only mode is in force.
+.SH SEE ALSO
+.BR systemctl (1),
+.BR journalctl (1),
+.BR udev (7)
+.PP
+The full documentation is at https://github.com/MAXIVA11/LOTUS/blob/main/docs/linux.md

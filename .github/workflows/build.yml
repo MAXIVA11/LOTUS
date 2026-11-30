@@ -67,6 +67,19 @@ jobs:
         with:
           subject-path: dist/lotus-*-linux-x64.tar.gz
 
+      # The same program as a Debian package. build-linux.sh makes it when dpkg-deb is there.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LOTUS-linux-deb
+          path: dist/lotus-usb_*_amd64.deb
+          if-no-files-found: error
+
+      - name: Attest the package
+        if: github.event_name == 'push'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/lotus-usb_*_amd64.deb
+
       # Broken input for the parsers: what a device says about itself, the
       # files of the policy store, the requests on the control channel.
       - name: Fuzz the parsers
@@ -100,4 +113,16 @@ jobs:
         with:
           name: linux-vm-console
           path: ${{ runner.temp }}/lotus-vm/console.log
+          if-no-files-found: ignore
+
+      # The life of the Debian package in the same kind of machine: installed,
+      # updated, removed and purged with apt, with a stick that has to stay blocked.
+      - name: Test the Debian package on a real kernel
+        run: bash tests/linux/deb-test.sh dist/lotus-usb_*_amd64.deb dist/linux/lotus-*-linux-x64 "$RUNNER_TEMP/lotus-deb"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-deb-console
+          path: ${{ runner.temp }}/lotus-deb/console.log
           if-no-files-found: ignore

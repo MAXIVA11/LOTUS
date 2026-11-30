@@ -310,7 +310,9 @@ namespace Lotus.Fuzz
                 new Target { Name = "codec", Seeds = CodecSeeds(), Run = FuzzCodec },
                 new Target { Name = "sealed", Seeds = SealedSeeds(), Run = FuzzSealed },
                 new Target { Name = "descriptor", Seeds = DescriptorSeeds(), Run = FuzzDescriptor },
-                new Target { Name = "sysfs", Seeds = SysfsSeeds(), Run = FuzzSysfs }
+                new Target { Name = "sysfs", Seeds = SysfsSeeds(), Run = FuzzSysfs },
+                new Target { Name = "look", Seeds = LookSeeds(), Run = FuzzLook },
+                new Target { Name = "policyfile", Seeds = PolicyFileSeeds(), Run = FuzzPolicyFile }
             };
         }
 
@@ -605,6 +607,106 @@ namespace Lotus.Fuzz
                 new byte[0],
                 new byte[] { 0, 0 }
             };
+        }
+
+        // ---------- what a device looks like ----------
+
+        private static readonly byte[] SampleDeviceDescriptor =
+        {
+            18, 1, 0x00, 0x02, 0, 0, 0, 8, 0x2C, 0x1A, 0x23, 0x2D, 0x10, 0x01, 1, 2, 0, 1
+        };
+
+        private static void FuzzLook(byte[] input)
+        {
+            // The bytes as one piece, the way Linux hands them over.
+            string whole = UsbFingerprint.FromBlob(input);
+            Require(whole.Length == 0 || UsbFingerprint.IsKnownForm(whole), "a look is empty or in the known form");
+            Require(whole == UsbFingerprint.FromBlob(input), "the same bytes always give the same look");
+            Require(whole.Length == 0 || (input.Length >= 27 && input[0] >= 18 && input[1] == 1),
+                "bytes that do not start with a device descriptor and a configuration give no look");
+
+            // The bytes as one configuration behind a known device, the way Windows hands them over.
+            string part = UsbFingerprint.Compute(SampleDeviceDescriptor, new List<byte[]> { input });
+            Require(part.Length == 0 || UsbFingerprint.IsKnownForm(part), "a look is empty or in the known form");
+            Require(part.Length == 0 || (input.Length >= 9 && input[1] == 2), "what is not a configuration gives no look");
+
+            // A look that was read back from a policy never matches by accident of form.
+            var entry = new TrustEntry { Kind = TrustKind.Model, Id = "VID_1A2C&PID_2D23", Functions = { "03" } };
+            if (whole.Length > 0) entry.Looks.Add(whole);
+            var device = new UsbDevice { Vid = "1A2C", Pid = "2D23", Functions = { "03" }, Fingerprint = part };
+            Require(entry.CoversLook(device) == (whole.Length == 0 || part.Length == 0 || whole == part),
+                "an entry covers a device exactly when one of them has no look or the looks are the same");
+        }
+
+        private static List<byte[]> LookSeeds()
+        {
+            var seeds = new List<byte[]>();
+            foreach (byte[] configuration in DescriptorSeeds())
+            {
+                seeds.Add(configuration);
+                seeds.Add(SampleDeviceDescriptor.Concat(configuration).ToArray());
+            }
+            // A keyboard as real ones are built, with the descriptor that says how its keys are laid out.
+            seeds.Add(SampleDeviceDescriptor.Concat(new byte[]
+            {
+                9, 2, 34, 0, 1, 1, 0, 0xA0, 50,
+                9, 4, 0, 0, 1, 3, 1, 1, 0,
+                9, 0x21, 0x11, 0x01, 0, 1, 0x22, 65, 0,
+                7, 5, 0x81, 3, 8, 0, 10
+            }).ToArray());
+            return seeds;
+        }
+
+        // ---------- the policy as a file ----------
+
+        private const string FilePassphrase = "nine green lanterns";
+        private static readonly List<byte[]> PolicyFileOriginals = new List<byte[]>();
+
+        private static void FuzzPolicyFile(byte[] input)
+        {
+            if (!PolicyFile.LooksLikePolicyFile(input))
+            {
+                Require(!Accepts<FormatException>(() => PolicyFile.Open(input, FilePassphrase)),
+                    "what does not look like a policy file is never opened");
+                return;
+            }
+            // The file says how much work making its key takes. A changed number can ask for seconds
+            // of it, which is allowed and only slow, so those are left out to keep the run moving.
+            int rounds = input[10] | input[11] << 8 | input[12] << 16 | input[13] << 24;
+            if (rounds > 20000 && rounds <= 10000000) return;
+
+            PolicyFileContent content = null;
+            if (Accepts<FormatException>(() => content = PolicyFile.Open(input, FilePassphrase)))
+            {
+                Require(PolicyFileOriginals.Any(original => original.AsSpan().SequenceEqual(input)),
+                    "a policy file that was changed in any way does not open");
+                Require(content != null && content.Policy != null, "an opened policy file holds a policy");
+                Require(!content.Policy.Trusted.Exists(entry => entry.LetIn),
+                    "a policy file never brings in an entry for a device that was only let in");
+            }
+            Require(!Accepts<FormatException>(() => PolicyFile.Open(input, FilePassphrase + "!")),
+                "a policy file does not open with another passphrase");
+        }
+
+        private static List<byte[]> PolicyFileSeeds()
+        {
+            PolicyFileOriginals.Clear();
+            DateTime now = new DateTime(2026, 11, 30, 9, 0, 0, DateTimeKind.Utc);
+            foreach (byte[] seed in PolicySeeds())
+            {
+                Policy policy;
+                try
+                {
+                    policy = Policy.FromJson(Encoding.UTF8.GetString(seed));
+                }
+                catch (FormatException)
+                {
+                    continue;
+                }
+                PolicyFileOriginals.Add(PolicyFile.Seal(policy, FilePassphrase, now, 1000));
+            }
+            PolicyFileOriginals.Add(PolicyFile.Seal(new Policy(), FilePassphrase, now, 1000));
+            return new List<byte[]>(PolicyFileOriginals);
         }
 
         // ---------- the same, read the way Linux hands it over ----------

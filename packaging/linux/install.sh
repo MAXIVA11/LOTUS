@@ -29,6 +29,12 @@ case "$(uname -m)" in
     x86_64|amd64) ;;
     *) fail "This build of LOTUS is for 64-bit Intel and AMD computers. This one is $(uname -m)." ;;
 esac
+# The Debian package keeps the same program in other places. A second copy
+# from this archive would be found first and leave the package's copy behind.
+if command -v dpkg-query >/dev/null 2>&1 &&
+    dpkg-query -W -f='${Status}' lotus-usb 2>/dev/null | grep -q 'ok installed$'; then
+    fail "LOTUS is installed here as the package lotus-usb. Update that with apt, or remove it first: sudo apt remove lotus-usb"
+fi
 
 updating=no
 [ -x /usr/local/bin/lotus ] && updating=yes

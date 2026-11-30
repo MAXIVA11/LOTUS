@@ -33,6 +33,13 @@ namespace Lotus.App
                 DeviceName.Text = "Someone tried to change LOTUS";
                 ReasonText.Text = ((e.Message ?? "") + " Click to open LOTUS.").Trim();
             }
+            else if (e.Type == EventTypes.Lookalike)
+            {
+                Headline.Text = "LOOKALIKE";
+                DeviceName.Text = string.IsNullOrWhiteSpace(e.DeviceName) ? "A USB device" : e.DeviceName;
+                ReasonText.Text = "It reports the name and number of a trusted device, but it does not look like " +
+                                  "that device. The trust does not count for it. Click to open LOTUS.";
+            }
             else
             {
                 string name = string.IsNullOrWhiteSpace(e.DeviceName) ? "A USB device" : e.DeviceName;

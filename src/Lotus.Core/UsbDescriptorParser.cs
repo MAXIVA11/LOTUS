@@ -25,6 +25,8 @@ namespace Lotus.Core
         public byte DeviceProtocol;
         public int Configurations;
         public List<UsbInterfaceInfo> Interfaces = new List<UsbInterfaceInfo>();
+        /// <summary>What the device looks like beyond its name and number. See UsbFingerprint.</summary>
+        public string Fingerprint = "";
 
         /// <summary>Class codes as compatible IDs, the form the classifier already understands.</summary>
         public List<string> ToCompatibleIds()

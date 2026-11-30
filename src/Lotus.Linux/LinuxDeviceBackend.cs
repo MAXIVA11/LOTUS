@@ -312,11 +312,13 @@ namespace Lotus.Linux
 
             var functions = new List<string>();
             DeviceKinds kinds = DeviceKinds.None;
+            bool keyboardOrMouse = false;
             foreach (UsbInterfaceInfo info in interfaces)
             {
                 string code = info.Class.ToString("X2");
                 if (!functions.Contains(code)) functions.Add(code);
                 kinds |= UsbClassifier.KindFromFunction(code);
+                if (UsbClassifier.SaysKeyboardOrMouse(info)) keyboardOrMouse = true;
             }
             if (mediaTransfer)
             {
@@ -335,10 +337,13 @@ namespace Lotus.Linux
             device.Functions = functions;
             device.Kinds = kinds;
             device.IsHub = deviceClass == 9 || functions.Contains("09");
+            device.KeyboardOrMouse = keyboardOrMouse && !device.IsHub;
             device.IsComposite = interfaces.Count > 1;
             // Without descriptors nothing is known, and the policy treats the device accordingly.
             device.FunctionsKnown = functions.Count > 0;
             device.Described = functions.Count > 0;
+            // A hub reports itself differently on a slow port than on a fast one, so it gets none.
+            device.Fingerprint = fromDescriptors && !device.IsHub ? UsbFingerprint.FromBlob(raw) : "";
             return fromDescriptors;
         }
 

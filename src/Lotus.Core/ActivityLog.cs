@@ -18,6 +18,8 @@ namespace Lotus.Core
         public const string Released = "released";
         /// <summary>A keyboard or mouse nobody approved was let in, because no other one was working.</summary>
         public const string InputLetIn = "input_let_in";
+        /// <summary>A device reports the name and number of a trusted device and does not look like it.</summary>
+        public const string Lookalike = "lookalike";
         public const string ReadOnlyOn = "readonly_on";
         public const string ReadOnlyOff = "readonly_off";
         public const string Warning = "warning";

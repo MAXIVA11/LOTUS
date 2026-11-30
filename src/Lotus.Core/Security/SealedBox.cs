@@ -26,6 +26,8 @@ namespace Lotus.Core
     {
         public const byte KindPolicy = 1;
         public const byte KindLedger = 2;
+        /// <summary>A policy taken out of LOTUS, under a key made from a passphrase. See PolicyFile.</summary>
+        public const byte KindPolicyFile = 3;
 
         private const byte FormatVersion = 2;
         private const int HeaderBytes = 36;

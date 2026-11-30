@@ -65,6 +65,21 @@ defaults_are() {
     [ "$(cat "$root"/usb*/authorized_default | sort -u | tr '\n' ' ')" = "$1 " ]
 }
 
+json_holds() {
+    sudo lotus status --json | python3 -c 'import json, sys, types
+d = types.SimpleNamespace(**json.load(sys.stdin))
+sys.exit(0 if eval(sys.argv[1]) else 1)' "$1"
+}
+
+# The session at the machine's own console, if someone is signed in there.
+seat_session() {
+    loginctl list-sessions --no-legend | awk '$4 == "seat0" { print $1; found = 1; exit } END { exit !found }'
+}
+
+no_seat_session() {
+    ! seat_session >/dev/null
+}
+
 case "${1:-}" in
     name) name "$2" ;;
     present) until_true "${3:-8}" name "$2" ;;
@@ -91,6 +106,32 @@ case "${1:-}" in
         sudo lotus status --json | python3 -c 'import json, sys, types
 d = types.SimpleNamespace(**json.load(sys.stdin))
 sys.exit(0 if eval(sys.argv[1]) else 1)' "$2"
+        ;;
+    # The same, asked again for a few seconds: the daemon looks at the system every two.
+    wait-json) until_true "${3:-10}" json_holds "$2" ;;
+    seat-session) seat_session ;;
+    # Someone signs in at the machine's own console, the way a person at the screen would.
+    sign-in)
+        sudo mkdir -p /etc/systemd/system/getty@tty1.service.d
+        printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin lotus --noclear %%I linux\n' |
+            sudo tee /etc/systemd/system/getty@tty1.service.d/autologin.conf >/dev/null
+        sudo systemctl daemon-reload
+        sudo systemctl restart getty@tty1
+        until_true 20 seat_session
+        ;;
+    sign-out)
+        sudo rm -f /etc/systemd/system/getty@tty1.service.d/autologin.conf
+        sudo systemctl daemon-reload
+        sid=$(seat_session) && sudo loginctl terminate-session "$sid"
+        sudo systemctl restart getty@tty1
+        until_true 20 no_seat_session
+        ;;
+    # t lock-screen true|false: what a desktop tells the login manager when its screen locks.
+    lock-screen)
+        sid=$(seat_session) || exit 2
+        path=$(busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager GetSession s "$sid" | awk '{ print $2 }' | tr -d '"')
+        [ -n "$path" ] || exit 2
+        busctl call org.freedesktop.login1 "$path" org.freedesktop.login1.Session SetLockedHint b "$2"
         ;;
     # t journal blocked [text]: the journal holds an entry for this kind of event, with the text in it.
     journal)

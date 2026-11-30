@@ -44,6 +44,7 @@ namespace Lotus.Core
         {
             var functions = new List<string>();
             DeviceKinds kinds = DeviceKinds.None;
+            bool keyboardOrMouse = false;
             bool composite = string.Equals(rootService, "usbccgp", StringComparison.OrdinalIgnoreCase);
             bool hub = false;
 
@@ -60,6 +61,7 @@ namespace Lotus.Core
             }
 
             AddFromIds(rootUpper, functions, ref kinds);
+            keyboardOrMouse |= SaysKeyboardOrMouse(rootUpper);
             kinds |= KindFromSetupClass(rootClass);
 
             // What the device declares on the wire counts as well as what Windows made
@@ -74,6 +76,7 @@ namespace Lotus.Core
                 }
                 described = descriptorUpper.Count > 0;
                 AddFromIds(descriptorUpper, functions, ref kinds);
+                keyboardOrMouse |= SaysKeyboardOrMouse(descriptorUpper);
             }
 
             int usbChildren = 0;
@@ -90,6 +93,7 @@ namespace Lotus.Core
                     }
                     usbChildren++;
                     AddFromIds(upper, functions, ref kinds);
+                    keyboardOrMouse |= SaysKeyboardOrMouse(upper);
                     kinds |= KindFromSetupClass(node.ClassName);
                 }
                 else if (enumerator == "USBSTOR" || enumerator == "SCSI")
@@ -108,6 +112,7 @@ namespace Lotus.Core
                 // A hub is only a hub. Whatever is plugged into it is judged separately.
                 kinds = DeviceKinds.Hub;
                 composite = false;
+                keyboardOrMouse = false;
             }
 
             device.IsHub = hub;
@@ -117,6 +122,30 @@ namespace Lotus.Core
             device.FunctionsKnown = described || !(composite && usbChildren == 0);
             if (device.FunctionsKnown && kinds == DeviceKinds.None) kinds = DeviceKinds.Other;
             device.Kinds = kinds;
+            device.KeyboardOrMouse = keyboardOrMouse;
+        }
+
+        /// <summary>
+        /// True when one of the IDs is that of a keyboard or mouse interface: input
+        /// class, the subclass a computer's firmware can use, protocol keyboard or mouse.
+        /// </summary>
+        private static bool SaysKeyboardOrMouse(List<string> upperIds)
+        {
+            foreach (string id in upperIds)
+            {
+                if (id.StartsWith(@"USB\CLASS_03&SUBCLASS_01&PROT_01", StringComparison.Ordinal) ||
+                    id.StartsWith(@"USB\CLASS_03&SUBCLASS_01&PROT_02", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>The same question for one interface as a device describes it.</summary>
+        public static bool SaysKeyboardOrMouse(UsbInterfaceInfo info)
+        {
+            return info.Class == 0x03 && info.SubClass == 0x01 && (info.Protocol == 0x01 || info.Protocol == 0x02);
         }
 
         /// <summary>The bus a node sits on: the part of its instance ID before the first backslash.</summary>

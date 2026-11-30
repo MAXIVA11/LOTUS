@@ -39,6 +39,11 @@ namespace Lotus.Core
         /// the installed service asks the system and everything else answers no.
         /// </summary>
         public Func<bool> OtherInputWorks;
+        /// <summary>
+        /// Whether someone is at the computer. Left empty, the system is asked.
+        /// Tests put their own answer in.
+        /// </summary>
+        public Func<SessionState> Session;
     }
 
     /// <summary>
@@ -90,7 +95,9 @@ namespace Lotus.Core
         private string lastStatus;
         private DateTime trustSweepNotBefore = DateTime.MinValue;
         private DateTime inputSweepNotBefore = DateTime.MinValue;
+        private DateTime lookSweepNotBefore = DateTime.MinValue;
         private DateTime? noInputSince;
+        private SessionState session = SessionState.Unknown;
 
         /// <summary>
         /// Raised after setup asked over the control pipe for the service to stop.
@@ -270,11 +277,18 @@ namespace Lotus.Core
         private bool ProcessArrivals()
         {
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool asked = false;
             while (arrivals.TryDequeue(out string id))
             {
                 if (!seen.Add(id)) continue;
                 try
                 {
+                    if (!asked)
+                    {
+                        // Once for the burst. Whether someone is there does not change between two devices of one hub.
+                        LookWhoIsThere();
+                        asked = true;
+                    }
                     enforcer.FastPass(policy, id);
                 }
                 catch (Exception ex)
@@ -306,8 +320,10 @@ namespace Lotus.Core
                             "Could not mark unplugged devices as blocked ahead of time. " + ex.Message);
                     }
                 }
+                LookWhoIsThere();
                 PassResult result = enforcer.RunOnce(policy);
                 if (KeepOneInputWorking(result.Devices)) Interlocked.Exchange(ref fullSoon, 1);
+                RememberLooks(result.Devices);
                 // A device that is being let in counts as unfinished business, so
                 // that the next look comes in a quarter of a second, not in two.
                 clean = result.Failures == 0 && result.Pending == 0;
@@ -330,6 +346,30 @@ namespace Lotus.Core
                 ReportPassError(ex);
             }
             return clean;
+        }
+
+        /// <summary>
+        /// Finds out whether someone is at the computer and tells the enforcer.
+        /// Only asked while the rule that needs the answer is on.
+        /// </summary>
+        private void LookWhoIsThere()
+        {
+            if (lockdown || !policy.Armed || !policy.HoldWhileLocked)
+            {
+                session = SessionState.Unknown;
+                enforcer.Away = false;
+                return;
+            }
+            try
+            {
+                session = options.Session != null ? options.Session() : platform.Session();
+            }
+            catch (Exception)
+            {
+                // Not knowing is treated as "someone is there", so that nothing is held by mistake.
+                session = SessionState.Unknown;
+            }
+            enforcer.Away = session == SessionState.Away;
         }
 
         /// <summary>
@@ -389,7 +429,9 @@ namespace Lotus.Core
         {
             if (lockdown) return false;
             List<TrustEntry> letIn = policy.Trusted.FindAll(entry => entry.LetIn);
-            bool wanted = policy.Armed && policy.ApproveInput;
+            // The rule about a locked computer can keep a keyboard out as well, and
+            // someone has to be able to type their password to unlock it.
+            bool wanted = policy.Armed && (policy.ApproveInput || policy.HoldWhileLocked);
             if (!wanted && letIn.Count == 0)
             {
                 noInputSince = null;
@@ -406,12 +448,15 @@ namespace Lotus.Core
             {
                 UsbDevice device = status.Device;
                 present.Add(device.InstanceId);
-                if (status.Decision.Reason == Reason.InputWaiting)
+                if (status.Decision.Reason == Reason.InputWaiting ||
+                    (status.Decision.Reason == Reason.HeldWhileLocked && (device.Kinds & DeviceKinds.Input) != 0))
                 {
                     if (waiting == null || BetterToLetIn(status.Device, waiting.Device)) waiting = status;
                     continue;
                 }
-                bool works = device.Started && !device.IsOff && (device.Kinds & DeviceKinds.Input) != 0;
+                // Only something a person can type or click with counts. A headset with buttons
+                // or a light controller that works does not get anyone to their password or to LOTUS.
+                bool works = device.Started && !device.IsOff && device.KeyboardOrMouse;
                 if (!works) continue;
                 if (status.Decision.Reason == Reason.Trusted && status.Decision.Trust != null && status.Decision.Trust.LetIn)
                 {
@@ -499,13 +544,70 @@ namespace Lotus.Core
         }
 
         /// <summary>
+        /// A trust entry made by an earlier version records what a device does
+        /// and not what it looks like. The first time such a device is seen, its
+        /// look is added to the entry. From then on a device that only copies the
+        /// name and number stands out. Every unit that is connected in that moment
+        /// counts, so two keyboards of one model are both remembered.
+        /// </summary>
+        private void RememberLooks(List<DeviceStatus> devices)
+        {
+            if (lockdown || !policy.Trusted.Exists(entry => entry.WantsLook())) return;
+            DateTime now = options.Clock != null ? options.Clock() : DateTime.UtcNow;
+            if (now < lookSweepNotBefore) return;
+
+            Policy next = null;
+            var learned = new List<TrustEntry>();
+            foreach (DeviceStatus status in devices)
+            {
+                UsbDevice device = status.Device;
+                if (!device.FunctionsKnown || !UsbFingerprint.IsKnownForm(device.Fingerprint)) continue;
+                TrustEntry trust = policy.FindTrust(device);
+                if (trust == null || !trust.WantsLook()) continue;
+                if (next == null) next = policy.Clone();
+                TrustEntry target = next.Trusted.Find(entry => entry.Kind == trust.Kind && entry.Id == trust.Id);
+                if (target == null || target.Looks.Contains(device.Fingerprint) ||
+                    target.Looks.Count >= TrustEntry.MaxLooks)
+                {
+                    continue;
+                }
+                target.Looks.Add(device.Fingerprint);
+                if (!learned.Contains(target)) learned.Add(target);
+            }
+            if (learned.Count == 0) return;
+
+            StoreContent previous = content;
+            content = new StoreContent { Policy = next, Serial = content.Serial };
+            if (!SaveStore())
+            {
+                content = previous;
+                lookSweepNotBefore = now + TimeSpan.FromMinutes(1);
+                return;
+            }
+            policy = next;
+            foreach (TrustEntry entry in learned)
+            {
+                log.Write(new LotusEvent
+                {
+                    Type = EventTypes.PolicyChanged,
+                    DeviceId = entry.Kind == TrustKind.Device ? entry.Id : "",
+                    DeviceName = entry.Name ?? "",
+                    Message = "LOTUS now remembers what " + (string.IsNullOrEmpty(entry.Name) ? entry.Id : entry.Name) +
+                              " looks like. A device that only copies its name and number is no longer treated as it."
+                });
+            }
+        }
+
+        /// <summary>
         /// Which of two waiting devices to let in when the computer has nothing to
-        /// type or click with. A plain keyboard or mouse comes before a device that
-        /// is something else as well, because a headset with buttons does not get
-        /// anyone to LOTUS. After that the choice only has to be the same every time.
+        /// type or click with. A device that says it is a keyboard or a mouse comes
+        /// first. After that, a plain input device comes before one that is something
+        /// else as well, because a headset with buttons does not get anyone to
+        /// LOTUS. After that the choice only has to be the same every time.
         /// </summary>
         private static bool BetterToLetIn(UsbDevice candidate, UsbDevice current)
         {
+            if (candidate.KeyboardOrMouse != current.KeyboardOrMouse) return candidate.KeyboardOrMouse;
             bool plain = candidate.Kinds == DeviceKinds.Input;
             bool currentPlain = current.Kinds == DeviceKinds.Input;
             if (plain != currentPlain) return plain;
@@ -799,6 +901,7 @@ namespace Lotus.Core
             reply["policy"] = Json.Parse(policy.ToJson());
             reply["ledger"] = Json.Parse(enforcer.Ledger.ToJson());
             reply["strictState"] = StrictState();
+            reply["session"] = session == SessionState.Away ? "away" : session == SessionState.Present ? "present" : "unknown";
             return reply;
         }
 
@@ -908,6 +1011,7 @@ namespace Lotus.Core
                   (p.AllowInput ? " (keyboards and mice stay allowed)" : "")
                 : "other USB devices allowed";
             if (p.ApproveInput) pnp += ", new keyboards and mice wait for approval";
+            if (p.HoldWhileLocked) pnp += ", new devices wait while the computer is locked";
             if (p.Strict && (p.Pnp == PnpMode.Block || p.ApproveInput)) pnp += ", new devices refused before they start";
             else if (p.Strict && p.Storage == StorageMode.Block) pnp += ", new storage devices refused before they start";
             string trusted = p.Trusted.Count == 1 ? "1 trusted entry" : p.Trusted.Count + " trusted entries";

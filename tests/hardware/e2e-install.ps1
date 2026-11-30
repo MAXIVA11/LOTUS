@@ -22,6 +22,16 @@
 #     for a vendor, a model and an instance path
 #   - trust that ends by itself, and the copy of the log in the Windows event log
 #   - new keyboards and mice waiting for approval, on a target that is an input device
+#   - a device that shows up while the screen is locked is held, and stays held
+#     after the screen is unlocked. THE TEST LOCKS THE SCREEN ONCE, about a
+#     minute in. About a minute later it beeps three times, and then waits up
+#     to five minutes for someone to unlock it
+#   - a device that reports the name and number of a trusted one and looks
+#     different waits, and is reported under its own event number
+#   - the policy written to an encrypted file and read back from the command line
+#   - with nothing trusted, every keyboard and mouse waits, and after fifteen
+#     seconds one of them is let in. FOR ABOUT TWENTY SECONDS NOBODY CAN TYPE
+#     OR CLICK ON THIS PC
 #   - an installation that puts the connected devices on the trusted list
 #   - the rescue command, with the service running and without it
 #   - a wrecked store locks LOTUS down, and running setup again resets it
@@ -222,6 +232,19 @@ function Get-Policy {
     }
     catch { }
     return $null
+}
+function Get-Session {
+    # "present", "away" or "unknown": whether the service sees someone at the screen.
+    try { return [string][Lotus.Core.Json]::GetString((New-Guard).Read().Data, 'session', '') } catch { return '' }
+}
+function Find-Again([string]$id) {
+    # Windows forgets the device and finds it again, as if it had just been plugged in.
+    $null = Forget-Device $id
+    Start-Sleep -Seconds 3
+    Start-Process pnputil.exe -ArgumentList '/scan-devices' -WindowStyle Hidden
+}
+function Get-Entry($policy, [string]$id) {
+    return $policy.Trusted | Where-Object { $_.Id -eq $id.ToUpperInvariant() } | Select-Object -First 1
 }
 function Get-StrictState {
     try { return [string][Lotus.Core.Json]::GetString((New-Guard).Read().Data, 'strictState', '') } catch { return '' }
@@ -663,6 +686,84 @@ try {
     $bad = @((Get-Scan).devices | Where-Object { $_.id -ne $Target -and $_.problem -ne 0 })
     Check 'devices that were running are not affected' ($bad.Count -eq 0) (($bad | ForEach-Object { $_.name }) -join ', ')
 
+    # ---------- D. the screen is locked ----------
+    # Early on purpose: whoever allowed the test to run is still at the PC to unlock it.
+    Section 'D. new devices wait while the screen is locked'
+    # Everything else is allowed, so that only this rule can switch the target off.
+    $hold = New-Policy $true 'Allow' 'Allow' $true @($Target) $false
+    $hold.HoldWhileLocked = $true
+    $reply = Send-Policy $hold
+    Check 'with the rule on and someone at the screen, the target works' ($reply.Ok -and (Wait-Until { $d = Get-Device $Target; $d.problem -eq 0 -and $d.state -eq 'Allowed' } 25)) "code=$($reply.Code) $($reply.Message) state=$((Get-Device $Target).state)"
+    Check 'the stored policy has the rule' ([bool](Get-Policy).HoldWhileLocked)
+    Check 'the service sees someone at the screen' (Wait-Until { (Get-Session) -eq 'present' } 10) "session=$(Get-Session)"
+    Check 'and so does this test' ([string][Lotus.Core.WindowsSession]::Read() -eq 'Present') "read=$([Lotus.Core.WindowsSession]::Read())"
+    Find-Again $Target
+    Check 'a device that shows up with someone at the screen works' (Wait-Until { $d = Get-Device $Target; $null -ne $d -and $d.problem -eq 0 -and $d.state -eq 'Allowed' } 25) "state=$((Get-Device $Target).state)"
+
+    # The target goes away before the screen is locked. What is connected when the
+    # screen is locked is not new when it shows up again, and is not held.
+    $null = Forget-Device $Target
+    Start-Sleep -Seconds 5
+    $t0 = Get-Date
+    Say '   locking the screen'
+    Start-Process rundll32.exe -ArgumentList 'user32.dll,LockWorkStation' -Wait
+    $lockSeen = Wait-Until { [string][Lotus.Core.WindowsSession]::Read() -eq 'Away' } 15
+    Check 'Windows reports the locked screen, and LOTUS reads it as nobody being there' $lockSeen "read=$([Lotus.Core.WindowsSession]::Read())"
+    if ($lockSeen) {
+        Check 'the service says nobody is there' (Wait-Until { (Get-Session) -eq 'away' } 10) "session=$(Get-Session)"
+        Start-Process pnputil.exe -ArgumentList '/scan-devices' -WindowStyle Hidden
+        $held = Wait-Until { (Get-Device $Target).state -eq 'Blocked' } 25
+        $d = Get-Device $Target
+        Check 'a device that shows up while the screen is locked is switched off' $held "state=$($d.state) why=$($d.why)"
+        Check 'the scan says why it waits' ($d.why -like 'Waiting, because it was plugged in while nobody was at this computer*') "why=$($d.why)"
+        $broken = @((Get-Scan).devices | Where-Object { $_.id -ne $Target -and $_.problem -ne 0 })
+        Check 'what was connected before the screen was locked still works' ($broken.Count -eq 0) (($broken | ForEach-Object { "$($_.name)=$($_.state)/$($_.problem)" }) -join ', ')
+        $lines = @(Get-Events | Where-Object { $_.type -eq 'blocked' -and $_.id -eq $Target -and (Get-EventTime $_) -ge $t0 -and $_.msg -like '*while nobody was at this computer*' })
+        Check 'the activity log has the block with its reason' ($lines.Count -ge 1)
+        Check 'and so does the Windows event log' (Wait-Until { @(Get-LogEntries 2100 $t0 | Where-Object { $_.Message -like "*$Target*" -and $_.Message -like '*while nobody was at this computer*' }).Count -ge 1 } 10)
+        Start-Sleep -Seconds 20
+        $letIn = @((Get-Policy).Trusted | Where-Object { $_.LetIn }).Count
+        Check 'with the keyboard and mouse of this PC working, it is not let in' ((Get-Device $Target).state -eq 'Blocked' -and $letIn -eq 0) "state=$((Get-Device $Target).state) let in=$letIn"
+
+        # For the record: what Windows does by itself with a new device behind the locked screen.
+        $ruleOff = $hold.Clone()
+        $ruleOff.HoldWhileLocked = $false
+        $reply = Send-Policy $ruleOff
+        Check 'with the rule switched off, the held device works again' ($reply.Ok -and (Wait-Until { $d = Get-Device $Target; $d.problem -eq 0 -and $d.state -eq 'Allowed' } 25)) "state=$((Get-Device $Target).state)"
+        Find-Again $Target
+        $ranLocked = Wait-Until { $d = Get-Device $Target; $null -ne $d -and $d.problem -eq 0 -and $d.started } 25
+        $stillLocked = [string][Lotus.Core.WindowsSession]::Read() -eq 'Away'
+        Say "   without the rule, Windows $(if ($ranLocked) { 'installed and started' } else { 'did not start' }) a device it found behind the locked screen (the screen was $(if ($stillLocked) { 'still locked' } else { 'no longer locked, so this says nothing' }))"
+        # The rule comes back, and the device shows up once more, so that it is held when the screen is unlocked.
+        $reply = Send-Policy $hold
+        $null = Forget-Device $Target
+        Start-Sleep -Seconds 4
+        $stillLocked = [string][Lotus.Core.WindowsSession]::Read() -eq 'Away'
+        Start-Process pnputil.exe -ArgumentList '/scan-devices' -WindowStyle Hidden
+        $heldAgain = Wait-Until { (Get-Device $Target).state -eq 'Blocked' } 25
+        if ($stillLocked) { Check 'with the rule back on, it is held again' ($reply.Ok -and $heldAgain) "state=$((Get-Device $Target).state)" }
+        else { Say '   the screen was unlocked before this point, so the second hold was not checked' }
+
+        # Three beeps: the screen may be unlocked now.
+        foreach ($n in 1..3) { try { [Console]::Beep(880, 300) } catch { }; Start-Sleep -Milliseconds 200 }
+        Say '   waiting for someone to unlock the screen, for five minutes at most'
+        $unlocked = Wait-Until { [string][Lotus.Core.WindowsSession]::Read() -eq 'Present' } 300
+        Check 'the screen was unlocked again' $unlocked "read=$([Lotus.Core.WindowsSession]::Read())"
+        if ($unlocked) {
+            Start-Sleep -Seconds 6
+            $d = Get-Device $Target
+            if ($heldAgain) { Check 'unlocking does not switch the device on' ($d.state -eq 'Blocked' -and (Get-Session) -eq 'present') "state=$($d.state) session=$(Get-Session)" }
+            Find-Again $Target
+            Check 'found again with someone at the screen, it works' (Wait-Until { $d = Get-Device $Target; $null -ne $d -and $d.problem -eq 0 -and $d.state -eq 'Allowed' } 25) "state=$((Get-Device $Target).state) problem=$((Get-Device $Target).problem)"
+        }
+    }
+    else {
+        Say '   the screen did not lock, so the rest of this section is skipped'
+    }
+    # Back to where the sections before left off.
+    $reply = Send-Policy $strict
+    Check 'the policy of the sections that follow is in force again' ($reply.Ok -and (Wait-Until { (Get-Device $Target).state -eq 'Blocked' -and (Test-Gate) -and (Get-StrictState) -eq 'on' } 30)) "state=$((Get-Device $Target).state) strict=$(Get-StrictState)"
+
     # ---------- E. tampering ----------
     Section 'E. killing the service'
     $before = (Get-ServiceInfo).ProcessId
@@ -1027,6 +1128,149 @@ try {
     $reply = Send-Policy (New-Policy $false 'Allow' 'Block' $false @($Target))
     Check 'disarmed again, the target works' ($reply.Ok -and (Wait-Until { $d = Get-Device $Target; $d.problem -eq 0 -and $d.state -eq 'Allowed' } 20))
 
+    Section 'G. a device that copies a trusted one'
+    $scan = Get-Scan
+    $noLook = @($scan.devices | Where-Object { $_.kinds -notlike '*hub*' -and $_.fingerprint -notmatch '^A1-[0-9A-F]{32}$' })
+    Check 'every device that is not a hub has a look' ($noLook.Count -eq 0) (($noLook | ForEach-Object { $_.name }) -join ', ')
+    $look = [string](Get-Device $Target).fingerprint
+    Say "   the target looks like $look"
+    Find-Again $Target
+    $back = Wait-Until { $d = Get-Device $Target; $null -ne $d -and $d.problem -eq 0 } 25
+    Check 'the look of the target is the same after Windows found it again' ($back -and $look -and (Get-Device $Target).fingerprint -eq $look) "now=$((Get-Device $Target).fingerprint)"
+
+    # Everything is trusted, each device with its look, and new keyboards and mice wait.
+    $pinned = New-Policy $true 'Allow' 'Allow' $true @() $false
+    $pinned.Input = [Lotus.Core.InputRule]::Approve
+    $reply = Send-Policy $pinned
+    Check 'trusted with its look, the target works' ($reply.Ok -and (Wait-Until { $d = Get-Device $Target; $d.problem -eq 0 -and $d.state -eq 'Trusted' } 25)) "code=$($reply.Code) $($reply.Message) state=$((Get-Device $Target).state)"
+    $kept = Get-Policy
+    $entry = Get-Entry $kept $Target
+    Check 'the stored entry remembers the look' ($null -ne $entry -and $entry.Looks.Count -eq 1 -and $entry.Looks[0] -eq $look) "looks=$($entry.Looks -join ' ')"
+
+    # The same entry as it would be, had it been made for another device with this name and number.
+    $other = $kept.Clone()
+    $otherEntry = Get-Entry $other $Target
+    $otherEntry.Looks.Clear()
+    $otherEntry.Looks.Add('A1-' + ('0' * 32))
+    $t0 = Get-Date
+    $reply = Send-Policy $other
+    $waits = $reply.Ok -and (Wait-Until { (Get-Device $Target).state -eq 'Blocked' } 25)
+    $d = Get-Device $Target
+    Check 'a device that does not look like the one that was trusted waits' $waits "code=$($reply.Code) $($reply.Message) state=$($d.state)"
+    Check 'the scan says what it is' ($d.why -like 'Waiting for approval. It reports the name and number of a trusted device*') "why=$($d.why)"
+    $lines = @(Get-Events | Where-Object { $_.type -eq 'lookalike' -and $_.id -eq $Target -and (Get-EventTime $_) -ge $t0 })
+    Check 'the activity log reports it once, as a lookalike' ($lines.Count -eq 1) "lines=$($lines.Count)"
+    $entry2103 = $null
+    $in2103 = Wait-Until { @(Get-LogEntries 2103 $t0 | Where-Object { $_.Message -like "*$Target*" }).Count -ge 1 } 10
+    if ($in2103) { $entry2103 = Get-LogEntries 2103 $t0 | Where-Object { $_.Message -like "*$Target*" } | Select-Object -First 1 }
+    Check 'the Windows event log has it under number 2103, as a warning' ($in2103 -and $entry2103.LevelDisplayName -eq 'Warning' -and $entry2103.Message -like '*does not look like the device that was trusted*') "level=$($entry2103.LevelDisplayName) message=$($entry2103.Message)"
+    $broken = @((Get-Scan).devices | Where-Object { $_.id -ne $Target -and $_.problem -ne 0 })
+    Check 'every other device still works' ($broken.Count -eq 0) (($broken | ForEach-Object { "$($_.name)=$($_.state)/$($_.problem)" }) -join ', ')
+
+    # What the app does when someone trusts the device again: the entry takes the new look as well.
+    $again = Get-Policy
+    $seen = [Lotus.Core.DeviceScanner]::ScanOne($Target)
+    $added = $null -ne $seen -and $again.AddTrust([Lotus.Core.TrustEntry]::ForDevice($seen))
+    $reply = Send-Policy $again
+    Check 'trusting it again switches it on' ($added -and $reply.Ok -and (Wait-Until { $d = Get-Device $Target; $d.problem -eq 0 -and $d.state -eq 'Trusted' } 25)) "added=$added state=$((Get-Device $Target).state)"
+    $entry = Get-Entry (Get-Policy) $Target
+    Check 'the entry then holds both looks' ($entry.Looks.Count -eq 2 -and $entry.Looks -contains $look) "looks=$($entry.Looks -join ' ')"
+
+    # An entry from an earlier version records no look. The service adds it the first time it sees the device.
+    $old = (Get-Policy).Clone()
+    foreach ($e in $old.Trusted) { $e.Looks.Clear() }
+    $t0 = Get-Date
+    $reply = Send-Policy $old
+    $learned = $reply.Ok -and (Wait-Until { $p = Get-Policy; $null -ne $p -and @($p.Trusted | Where-Object { $_.Functions.Count -gt 0 -and $_.Looks.Count -eq 0 }).Count -eq 0 } 20)
+    $without = @((Get-Policy).Trusted | Where-Object { $_.Looks.Count -eq 0 } | ForEach-Object { $_.Name })
+    Check 'entries without a look get one the first time their device is seen' $learned "still without: $($without -join ', ')"
+    $entry = Get-Entry (Get-Policy) $Target
+    Check 'the target has its own look again, and only that' ($entry.Looks.Count -eq 1 -and $entry.Looks[0] -eq $look) "looks=$($entry.Looks -join ' ')"
+    Check 'the log says so' (@(Get-Events | Where-Object { $_.type -eq 'policy_changed' -and (Get-EventTime $_) -ge $t0 -and $_.msg -like '*now remembers what*' }).Count -ge 1)
+
+    Section 'G. the policy as a file'
+    $policyFile = Join-Path $env:TEMP 'lotus-e2e.lotuspolicy'
+    $passFile = Join-Path $env:TEMP 'lotus-e2e-passphrase.txt'
+    $wrongFile = Join-Path $env:TEMP 'lotus-e2e-wrong.txt'
+    Remove-Item $policyFile, $passFile, $wrongFile -ErrorAction SilentlyContinue
+    Set-Content -Path $passFile -Value 'e2e passphrase 1234' -Encoding ascii
+    Set-Content -Path $wrongFile -Value 'e2e passphrase 1235' -Encoding ascii
+    $exported = Get-Policy
+    # An empty line on the input, so that the program can never sit waiting for someone to type.
+    $out = ('' | & $guard --export $policyFile --passphrase-file $passFile) -join ' '
+    Check 'the command line writes the policy to a file' ($LASTEXITCODE -eq 0 -and (Test-Path $policyFile)) "exit=$LASTEXITCODE $out"
+    $bytes = if (Test-Path $policyFile) { [IO.File]::ReadAllBytes($policyFile) } else { [byte[]]@() }
+    Check 'it is a LOTUS policy file and shows nothing readable' ([Lotus.Core.PolicyFile]::LooksLikePolicyFile($bytes) -and (Test-Unreadable $policyFile)) "bytes=$($bytes.Length)"
+
+    $empty = New-Object Lotus.Core.Policy
+    $reply = Send-Policy $empty
+    Check 'the policy is emptied before the file is brought back' ($reply.Ok -and (Get-Policy).Trusted.Count -eq 0)
+    $out = ('' | & $guard --import $policyFile --passphrase-file $passFile) -join ' '
+    Check 'from a script, an import without --yes changes nothing and says so' ($LASTEXITCODE -eq 2 -and $out -like '*Add --yes*' -and (Get-Policy).Trusted.Count -eq 0) "exit=$LASTEXITCODE $out"
+    $out = ('' | & $guard --import $policyFile --passphrase-file $wrongFile --yes) -join ' '
+    Check 'a wrong passphrase opens nothing' ($LASTEXITCODE -eq 1 -and $out -like '*passphrase is wrong*' -and (Get-Policy).Trusted.Count -eq 0) "exit=$LASTEXITCODE $out"
+    if ($bytes.Length -gt 100) {
+        $changed = [byte[]]$bytes.Clone()
+        $changed[100] = $changed[100] -bxor 1
+        $changedFile = Join-Path $env:TEMP 'lotus-e2e-changed.lotuspolicy'
+        [IO.File]::WriteAllBytes($changedFile, $changed)
+        $out = ('' | & $guard --import $changedFile --passphrase-file $passFile --yes) -join ' '
+        Check 'a file with one changed bit is refused' ($LASTEXITCODE -eq 1 -and (Get-Policy).Trusted.Count -eq 0) "exit=$LASTEXITCODE $out"
+        Remove-Item $changedFile -ErrorAction SilentlyContinue
+    }
+    $out = ('' | & $guard --import $policyFile --passphrase-file $passFile --trusted-only --yes) -join ' '
+    $after = Get-Policy
+    Check 'with --trusted-only the trusted list comes in and the switches stay' ($LASTEXITCODE -eq 0 -and -not $after.Armed -and $after.Trusted.Count -eq $exported.Trusted.Count) "exit=$LASTEXITCODE trusted=$($after.Trusted.Count) armed=$($after.Armed) $out"
+    $out = ('' | & $guard --import $policyFile --passphrase-file $passFile --yes) -join ' '
+    $after = Get-Policy
+    Check 'the import puts the exported policy in force, entry for entry' ($LASTEXITCODE -eq 0 -and $null -ne $after -and $after.ToJson() -eq $exported.ToJson()) "exit=$LASTEXITCODE $out"
+    Check 'and every device works under it' (Wait-Until { @((Get-Scan).devices | Where-Object { $_.problem -ne 0 }).Count -eq 0 } 25)
+    Remove-Item $policyFile, $passFile, $wrongFile -ErrorAction SilentlyContinue
+
+    Section 'G. with nothing to type or click with, one keyboard or mouse is let in'
+    $scan = Get-Scan
+    $real = @($scan.devices | Where-Object { $_.keyboardOrMouse })
+    Say "   keyboards and mice on USB: $(($real | ForEach-Object { $_.name }) -join ', ')"
+    $inputOnly = @($scan.devices | Where-Object { $_.kinds -like '*Input*' -and -not $_.keyboardOrMouse })
+    Say "   other input devices, which nobody can type or click with: $(($inputOnly | ForEach-Object { $_.name }) -join ', ')"
+    if ($real.Count -eq 0 -or @($scan.otherInput).Count -gt 0) {
+        Say '   skipped: this PC has no USB keyboard or mouse, or it has one that is not on USB'
+    }
+    else {
+        # Nothing is trusted, so every keyboard and mouse of this PC waits. Until one is let in, nobody can type or click.
+        $bare = New-Object Lotus.Core.Policy
+        $bare.Armed = $true
+        $bare.Input = [Lotus.Core.InputRule]::Approve
+        $t0 = Get-Date
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $reply = Send-Policy $bare
+        $allWait = $reply.Ok -and (Wait-Until { @((Get-Scan).devices | Where-Object { $_.keyboardOrMouse -and $_.state -ne 'Blocked' }).Count -eq 0 } 12)
+        Check 'with nothing trusted, every keyboard and mouse waits' $allWait "code=$($reply.Code) $($reply.Message)"
+        $stillOn = @((Get-Scan).devices | Where-Object { $_.kinds -like '*Input*' -and $_.problem -eq 0 })
+        Say "   input devices that still work at this point: $(if ($stillOn.Count) { ($stillOn | ForEach-Object { "$($_.name) ($($_.why))" }) -join ', ' } else { 'none' })"
+        $letIn = Wait-Until { $p = Get-Policy; $null -ne $p -and @($p.Trusted | Where-Object { $_.LetIn }).Count -ge 1 } 45
+        $seconds = [int]$watch.Elapsed.TotalSeconds
+        $entries = @((Get-Policy).Trusted | Where-Object { $_.LetIn })
+        Say "   after $seconds seconds: $(($entries | ForEach-Object { "$($_.Name) [$($_.Id)]" }) -join ', ')"
+        Check 'after a while one of them is let in' ($letIn -and $entries.Count -eq 1) "let in=$($entries.Count)"
+        Check 'not before the fifteen seconds were over' ($seconds -ge 14) "seconds=$seconds"
+        if ($entries.Count -ge 1) {
+            $chosen = $entries[0].Id
+            Check 'it is one that says it is a keyboard or a mouse' (@($real | ForEach-Object { $_.id }) -contains $chosen) "id=$chosen"
+            Check 'it works again' (Wait-Until { (Get-Device $chosen).problem -eq 0 } 25) "problem=$((Get-Device $chosen).problem)"
+            Check 'the scan shows it as let in and not approved' ((Get-Device $chosen).why -like 'Let in without approval*') "why=$((Get-Device $chosen).why)"
+            Start-Sleep -Seconds 6
+            $waiting = @((Get-Scan).devices | Where-Object { $_.keyboardOrMouse -and $_.state -eq 'Blocked' })
+            Check 'the others keep waiting' ($waiting.Count -eq $real.Count - 1 -and @((Get-Policy).Trusted | Where-Object { $_.LetIn }).Count -eq 1) "waiting=$($waiting.Count) of $($real.Count)"
+            Check 'the activity log says it was let in without approval' (@(Get-Events | Where-Object { $_.type -eq 'input_let_in' -and $_.id -eq $chosen -and (Get-EventTime $_) -ge $t0 }).Count -eq 1)
+            Check 'the Windows event log has it under number 2102' (Wait-Until { @(Get-LogEntries 2102 $t0).Count -ge 1 } 10)
+        }
+    }
+    # Everything but the target trusted and LOTUS disarmed, as the sections that follow expect.
+    $reply = Send-Policy (New-Policy $false 'Allow' 'Block' $false @($Target))
+    Check 'trusted and disarmed again, every device works' ($reply.Ok -and (Wait-Until { @((Get-Scan).devices | Where-Object { $_.problem -ne 0 }).Count -eq 0 } 40)) (((Get-Scan).devices | Where-Object { $_.problem -ne 0 } | ForEach-Object { "$($_.name)=$($_.state)/$($_.problem)" }) -join ', ')
+    Check 'nothing that was only let in is left on the trusted list' (@((Get-Policy).Trusted | Where-Object { $_.LetIn }).Count -eq 0)
+
     # ---------- H. the app ----------
     Section 'H. app'
     $app = Start-Process -FilePath (Join-Path $installDir 'LOTUS.exe') -PassThru
@@ -1048,8 +1292,11 @@ try {
         if ($choices) {
             Check 'and shows the one in force' ($always.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected -eq (Get-Policy).AllowInput)
         }
+        $holdBox = Find-Part $main 'HoldWhileLocked'
+        Check 'the control page has the switch for a locked PC, and it shows the policy' ($null -ne $holdBox -and ($holdBox.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -eq 'On') -eq [bool](Get-Policy).HoldWhileLocked)
         (Find-Part $main 'NavTrusted').GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
         $shown = Wait-Until { $null -ne (Find-Part $main 'TrustUntil') } 10
+        Check 'the trusted page offers export and import of the policy' ($null -ne (Find-Part $main 'PolicyExport') -and $null -ne (Find-Part $main 'PolicyImport'))
         Check 'the trusted page has a field for the end of every entry' $shown
         if ($shown) {
             $typeIn = {

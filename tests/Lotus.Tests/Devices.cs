@@ -31,7 +31,7 @@ namespace Lotus.Tests
             {
                 InstanceId = KeyboardId, Name = "USB Keyboard", Vid = "1A2C", Pid = "2D23",
                 IsComposite = true, Functions = new List<string> { "03" }, Kinds = DeviceKinds.Input,
-                Started = true, Disableable = false
+                KeyboardOrMouse = true, Started = true, Disableable = false
             };
         }
 
@@ -40,7 +40,8 @@ namespace Lotus.Tests
             return new UsbDevice
             {
                 InstanceId = MouseId, Name = "Wireless Receiver", Vendor = "Logitech", Vid = "046D", Pid = "C542",
-                Functions = new List<string> { "03" }, Kinds = DeviceKinds.Input, Started = true
+                Functions = new List<string> { "03" }, Kinds = DeviceKinds.Input, KeyboardOrMouse = true,
+                Started = true
             };
         }
 

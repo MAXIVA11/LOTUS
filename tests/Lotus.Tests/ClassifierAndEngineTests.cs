@@ -52,6 +52,40 @@ namespace Lotus.Tests
         }
 
         [Fact]
+        public void A_keyboard_and_a_mouse_say_so_and_other_input_devices_do_not()
+        {
+            // A keyboard with a second interface for its media keys.
+            UsbDevice keyboard = Classify("usbccgp", new[] { @"USB\VID_1A2C&PID_2D23", @"USB\COMPOSITE" },
+                Node(@"USB\VID_1A2C&PID_2D23&MI_00\6&C3A2486&0&0000", "HIDClass", @"USB\Class_03&SubClass_01&Prot_01", @"USB\Class_03"),
+                Node(@"USB\VID_1A2C&PID_2D23&MI_01\6&C3A2486&0&0001", "HIDClass", @"USB\Class_03&SubClass_00&Prot_00", @"USB\Class_03"));
+            Assert.True(keyboard.KeyboardOrMouse);
+
+            UsbDevice mouse = Classify("HidUsb", new[] { @"USB\VID_046D&PID_C077", @"USB\Class_03&SubClass_01&Prot_02", @"USB\Class_03" });
+            Assert.True(mouse.KeyboardOrMouse);
+
+            // Read from the device itself, before Windows has listed anything.
+            var early = new UsbDevice();
+            UsbClassifier.Classify(early, "USB", "usbccgp", new[] { @"USB\COMPOSITE" }, null,
+                new[] { @"USB\CLASS_03&SUBCLASS_01&PROT_01", @"USB\CLASS_08&SUBCLASS_06&PROT_50" });
+            Assert.True(early.KeyboardOrMouse);
+            Assert.Equal(DeviceKinds.Input | DeviceKinds.Storage, early.Kinds);
+
+            // A headset with buttons, a light controller, a game pad: input devices, but nothing to type or click with.
+            UsbDevice headset = Classify("usbccgp", new[] { @"USB\COMPOSITE" },
+                Node(@"USB\VID_03F0&PID_0C9D&MI_00\1", "MEDIA", @"USB\Class_01&SubClass_01&Prot_00", @"USB\Class_01"),
+                Node(@"USB\VID_03F0&PID_0C9D&MI_03\1", "HIDClass", @"USB\Class_03&SubClass_00&Prot_00", @"USB\Class_03"));
+            Assert.Equal(DeviceKinds.Audio | DeviceKinds.Input, headset.Kinds);
+            Assert.False(headset.KeyboardOrMouse);
+            UsbDevice other = Classify("HidUsb", new[] { @"USB\Class_03&SubClass_01&Prot_00", @"USB\Class_03" });
+            Assert.False(other.KeyboardOrMouse);
+
+            // A hub is only a hub, whatever one of its IDs says.
+            UsbDevice hub = Classify("usbhub3", new[] { @"USB\USB30_HUB", @"USB\Class_03&SubClass_01&Prot_01" });
+            Assert.False(hub.KeyboardOrMouse);
+            Assert.False(Classify("USBSTOR", new[] { @"USB\Class_08&SubClass_06&Prot_50" }).KeyboardOrMouse);
+        }
+
+        [Fact]
         public void A_composite_device_with_no_interfaces_yet_is_unknown()
         {
             UsbDevice d = Classify("usbccgp", new[] { @"USB\COMPOSITE" });

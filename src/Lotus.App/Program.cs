@@ -265,6 +265,25 @@ namespace Lotus.App
             Shot("05-devices");
             window.GoTo("trusted");
             Shot("06-trusted");
+
+            // The policy as a file: the two passphrase dialogs, and what an import says before it is applied.
+            window.ShowFileOverlayForScreenshot(true);
+            Shot("10-export-dialog");
+            window.ShowFileOverlayForScreenshot(false);
+            Shot("11-import-dialog");
+            window.HideFileOverlay();
+            var file = new PolicyFileContent
+            {
+                Policy = new Policy { Armed = true, Storage = StorageMode.Block, Input = InputRule.Approve },
+                ExportedUtc = new DateTime(2026, 12, 1, 9, 30, 0, DateTimeKind.Local).ToUniversalTime(),
+                Version = LotusPaths.Version
+            };
+            file.Policy.AddTrust(new TrustEntry { Kind = TrustKind.Vendor, Id = "VID_046D", Name = "Every device from vendor 046D" });
+            ImportPlan import = vm.PlanImport(file, false, true);
+            window.ShowOverlayForScreenshot(vm.ConfirmImport(import, file, false));
+            Shot("12-import-confirm");
+            window.HideOverlay();
+
             window.GoTo("activity");
             Shot("07-activity");
             window.GoTo("about");

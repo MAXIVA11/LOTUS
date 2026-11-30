@@ -255,6 +255,89 @@ namespace Lotus.Linux.Tests
             Assert.Equal(DeviceKinds.None, mystery.Kinds);
         }
 
+        [Theory]
+        // Someone at the screen, unlocked.
+        [InlineData("Seat=seat0\nRemote=no\nClass=user\nActive=yes\nState=active\nLockedHint=no\n", SessionState.Present)]
+        // The same with the screen locked.
+        [InlineData("Seat=seat0\nRemote=no\nClass=user\nActive=yes\nState=active\nLockedHint=yes\n", SessionState.Away)]
+        // Only someone over SSH.
+        [InlineData("Seat=\nRemote=yes\nClass=user\nActive=yes\nState=active\nLockedHint=no\n", SessionState.Away)]
+        // A session without a seat, such as one opened by a program.
+        [InlineData("Seat=\nRemote=no\nClass=user\nActive=yes\nState=active\nLockedHint=no\n", SessionState.Away)]
+        // The sign-in screen of a desktop.
+        [InlineData("Seat=seat0\nRemote=no\nClass=greeter\nActive=yes\nState=active\nLockedHint=no\n", SessionState.Away)]
+        // Signed in, but switched to another console.
+        [InlineData("Seat=seat0\nRemote=no\nClass=user\nActive=no\nState=online\nLockedHint=no\n", SessionState.Away)]
+        // Two sessions: one over SSH and one at the screen.
+        [InlineData("Seat=\nRemote=yes\nClass=user\nActive=yes\nState=active\nLockedHint=no\n\nSeat=seat0\nRemote=no\nClass=user\nActive=yes\nState=active\nLockedHint=no\n", SessionState.Present)]
+        // Two at the screen, the one in front locked, the other in the background.
+        [InlineData("Seat=seat0\nRemote=no\nClass=user\nActive=yes\nState=active\nLockedHint=yes\n\nSeat=seat0\nRemote=no\nClass=user\nActive=no\nState=online\nLockedHint=no\n", SessionState.Away)]
+        // A login manager that does not know about locking.
+        [InlineData("Seat=seat0\nRemote=no\nClass=user\nActive=yes\nState=active\n", SessionState.Present)]
+        // Nothing that can be read.
+        [InlineData("", SessionState.Unknown)]
+        [InlineData("garbage without the sign\n", SessionState.Unknown)]
+        public void The_login_managers_answer_says_whether_someone_is_at_the_screen(string shown, SessionState expected)
+        {
+            Assert.Equal(expected, LinuxSession.Judge(shown));
+            Assert.Equal(expected, LinuxSession.Judge(shown.Replace("\n", "\r\n")));
+        }
+
+        [Fact]
+        public void Away_from_the_real_device_tree_nobody_is_asked_who_is_there()
+        {
+            var platform = new LinuxPlatform(sys.Root);
+            Assert.Equal(SessionState.Unknown, platform.Session());
+            platform.SessionReader = () => SessionState.Away;
+            Assert.Equal(SessionState.Away, platform.Session());
+        }
+
+        [Fact]
+        public void Every_device_gets_a_look_from_its_descriptors_and_a_hub_gets_none()
+        {
+            sys.PlugStick();
+            sys.PlugKeyboard();
+            sys.Plug("1-3", 0x05E3, 0x0608, "USB Hub", null, new[] { FakeSysfs.Hub }, deviceClass: 9);
+            sys.Plug("1-4", 0x03F0, 0x0001, "Printer", null, null, deviceClass: 7, withDescriptors: false);
+            List<UsbDevice> devices = Backend().Scan();
+
+            UsbDevice stick = devices.Single(d => d.Location == "1-2");
+            UsbDevice keyboard = devices.Single(d => d.Location == "1-1");
+            Assert.True(UsbFingerprint.IsKnownForm(stick.Fingerprint));
+            Assert.True(UsbFingerprint.IsKnownForm(keyboard.Fingerprint));
+            Assert.NotEqual(stick.Fingerprint, keyboard.Fingerprint);
+            // The same again on a second look, and in the entry that trusts the device.
+            Assert.Equal(stick.Fingerprint, Backend().Scan().Single(d => d.Location == "1-2").Fingerprint);
+            Assert.Equal(new[] { keyboard.Fingerprint }, TrustEntry.ForModel(keyboard).Looks);
+
+            // A hub reports itself differently on a slow port, and without descriptors there is nothing to go by.
+            Assert.Equal("", devices.Single(d => d.Location == "1-3").Fingerprint);
+            Assert.Equal("", devices.Single(d => d.Location == "1-4").Fingerprint);
+        }
+
+        [Fact]
+        public void A_device_that_copies_the_name_and_number_of_another_has_another_look()
+        {
+            // Two devices that both say they are 0627:0001 with serial 42. One is a keyboard,
+            // the other a keyboard with a second interface, as an injection tool might build it.
+            sys.Plug("1-1", 0x0627, 0x0001, "QEMU USB Keyboard", "42", new[] { FakeSysfs.Keyboard });
+            UsbDevice real = Assert.Single(Backend().Scan());
+            sys.Unplug("1-1");
+            sys.Plug("1-1", 0x0627, 0x0001, "QEMU USB Keyboard", "42", new[] { FakeSysfs.Keyboard, FakeSysfs.Mouse });
+            UsbDevice copy = Assert.Single(Backend().Scan());
+
+            Assert.Equal(real.InstanceId, copy.InstanceId);
+            Assert.Equal(real.Functions, copy.Functions);
+            Assert.NotEqual(real.Fingerprint, copy.Fingerprint);
+
+            var policy = new Policy { Armed = true, Input = InputRule.Approve };
+            policy.AddTrust(TrustEntry.ForDevice(real));
+            Assert.Equal(Reason.Trusted, PolicyEngine.Evaluate(policy, real, TimeSpan.MaxValue).Reason);
+            Decision decision = PolicyEngine.Evaluate(policy, copy, TimeSpan.MaxValue);
+            Assert.True(decision.IsBlock);
+            Assert.True(decision.Lookalike);
+        }
+
         [Fact]
         public void Broken_descriptors_do_not_stop_the_scan()
         {

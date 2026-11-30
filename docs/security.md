@@ -45,6 +45,19 @@ Two files in `C:\ProgramData\LOTUS` are readable by every user, because the noti
 
 The service writes the same lines to the Application log of Windows, under the source `LotusGuard`. Windows lets signed-in users read that log, so it shows what `events.jsonl` shows and nothing more. [logging.md](logging.md) has the event numbers. When a trust entry reaches its end, the line that says so names that entry, which by then is off the list.
 
+## The policy file
+
+A policy can be exported to a file and imported on another computer. The store on disk cannot be moved, because its key is tied to the PC, so the file gets a key of its own.
+
+- The key is made from a passphrase with PBKDF2 and HMAC-SHA256, 600,000 rounds and a random 16-byte salt for every file. The result is bound to every byte of the file's header.
+- The content sits in the same container as the store: AES-256 in CBC mode, then HMAC-SHA256 over the whole container, with separate keys for the two. It is padded to a multiple of 1024 bytes.
+- A wrong passphrase and a changed file give the same answer, and nothing is decrypted before the seal has been checked.
+- A file names its own number of rounds. More than ten million is refused before any work is done, so a made-up file cannot keep the reader busy for long.
+- Entries the service made for a device it let in without approval are not written to a file and not taken from one. Entries whose time has run out are not written.
+- LOTUS does not store the passphrase anywhere. Export and import run in the app or the command line tool, which an administrator started and which already has the policy from the service.
+
+The strength of the file is the strength of the passphrase. The minimum is 8 characters, and a longer one is better.
+
 ## Strict mode
 
 With "Refuse new devices before they start" on, LOTUS uses the device installation restrictions that are built into Windows, the ones Group Policy offers under "Device Installation Restrictions". Windows checks them every time it is about to install a device, before any driver is loaded.
@@ -112,9 +125,10 @@ Examined and found sound: the JSON reader used on the control pipe (depth limit,
 ## Where the protection ends
 
 - LOTUS has no password. Anyone who can run the app as an administrator can disarm it or trust a device. LOTUS protects the policy from other users, from other programs and from people who find its files, and it takes its orders from administrators.
-- Trust is based on what a device reports. A device built to copy the vendor ID, product ID, serial number and interfaces of a trusted device is treated as that device. Trusting a whole model accepts any device that claims that model, and trusting a whole vendor accepts any device that claims that vendor. An entry typed in by hand does not record what the device does, so it is not withdrawn when the device shows up with another function.
+- Trust is based on what a device reports. Since 1.8.0 a trust entry records a fingerprint of the device's descriptors, so a device that copies the vendor ID, product ID and serial number alone is no longer taken for the trusted one. The common keystroke injection tools let their user set those three values with a line of script. Copying the rest takes a programmable board and descriptors written for the purpose. A device built to copy the whole descriptor set of a trusted device is still treated as that device, and so is one whose descriptors Windows would not read back. Trusting a whole model accepts any device that claims that model, and trusting a whole vendor accepts any device that claims that vendor. An entry typed in by hand does not record what the device does, so it is not withdrawn when the device shows up with another function.
 - With keyboards and mice set to Always work, which is the default, any device that is only a keyboard or mouse works. Set them to Approve new to stop devices that type on their own.
-- Approve new lets one waiting input device in when no keyboard and no mouse has worked for 15 seconds. Someone who can unplug every keyboard and mouse of the computer can use that to get one device in. It is marked, logged, and goes back to waiting when an approved one works. A computer that runs without keyboard and mouse should use Trusted only, which has no such door.
+- "Hold new devices while this PC is locked" stops a device that arrives while nobody is there. It does nothing about a device that is plugged in while someone is at the PC and misbehaves later, and nothing about a device that was already connected. It takes the word of Windows, or of the login manager on Linux, for whether someone is there.
+- Approve new, and the rule for a locked PC, let one waiting input device in when no keyboard and no mouse has worked for 15 seconds. Someone who can unplug every keyboard and mouse of the computer can use that to get one device in. It is marked, logged, and goes back to waiting when an approved one works. A computer that runs without keyboard and mouse should use Trusted only, which has no such door.
 - With strict mode off, which is how LOTUS starts, or where it is not available, a blocked device this PC has never seen runs for a few milliseconds before LOTUS has it switched off. Windows reads its descriptors and loads its driver in that time.
 - Even with strict mode on, Windows reads the descriptors of every device that is plugged in, because that is how it learns what the device is. A device built to attack the Windows USB drivers through its descriptors is not stopped by LOTUS.
 - Trust entries carried over from LOTUS 1.0 do not record what the device does, because 1.0 did not store that. Remove such a device from the trusted list and trust it again to pin its functions.

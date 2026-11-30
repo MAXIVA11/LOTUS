@@ -38,9 +38,11 @@
     <Compile Include="..\Lotus.Core\UsbClassifier.cs" Link="Core\UsbClassifier.cs" />
     <Compile Include="..\Lotus.Core\UsbDescriptorParser.cs" Link="Core\UsbDescriptorParser.cs" />
     <Compile Include="..\Lotus.Core\UsbDevice.cs" Link="Core\UsbDevice.cs" />
+    <Compile Include="..\Lotus.Core\UsbFingerprint.cs" Link="Core\UsbFingerprint.cs" />
     <Compile Include="..\Lotus.Core\Security\GuardProtocol.cs" Link="Core\GuardProtocol.cs" />
     <Compile Include="..\Lotus.Core\Security\GuardReads.cs" Link="Core\GuardReads.cs" />
     <Compile Include="..\Lotus.Core\Security\ObjectCodec.cs" Link="Core\ObjectCodec.cs" />
+    <Compile Include="..\Lotus.Core\Security\PolicyFile.cs" Link="Core\PolicyFile.cs" />
     <Compile Include="..\Lotus.Core\Security\SealedBox.cs" Link="Core\SealedBox.cs" />
     <Compile Include="..\Lotus.Core\Security\Secrets.cs" Link="Core\Secrets.cs" />
     <Compile Include="..\Lotus.Core\Security\SecureStore.cs" Link="Core\SecureStore.cs" />

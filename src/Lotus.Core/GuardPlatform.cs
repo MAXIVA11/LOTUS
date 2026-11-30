@@ -18,6 +18,17 @@ namespace Lotus.Core
         public const int Removed = 9;
     }
 
+    /// <summary>Whether someone is at the computer.</summary>
+    public enum SessionState
+    {
+        /// <summary>It could not be found out. Treated as "someone is there", so that nothing is held by mistake.</summary>
+        Unknown,
+        /// <summary>Someone is signed in at the computer's own screen and the screen is not locked.</summary>
+        Present,
+        /// <summary>The screen is locked, or nobody is signed in at it.</summary>
+        Away
+    }
+
     /// <summary>A backend that can say why it does not know which disk the system runs from.</summary>
     public interface IReportsSystemDisk
     {
@@ -81,6 +92,12 @@ namespace Lotus.Core
         public virtual bool OtherInputWorks()
         {
             return false;
+        }
+
+        /// <summary>Whether someone is at the computer right now. Asked often, so it has to be cheap.</summary>
+        public virtual SessionState Session()
+        {
+            return SessionState.Unknown;
         }
 
         /// <summary>Tells the store how to keep its key on this system.</summary>

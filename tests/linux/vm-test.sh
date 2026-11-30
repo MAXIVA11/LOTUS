@@ -18,154 +18,29 @@ package=$(cd "$package" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 work=${2:-$(mktemp -d /tmp/lotus-vm.XXXXXX)}
 mkdir -p "$work"
-cache=${LOTUS_VM_CACHE:-$HOME/.cache/lotus-vm}
-image_url=${LOTUS_VM_IMAGE:-https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img}
-port=${LOTUS_VM_PORT:-2222}
-qmp="$work/qmp.sock"
-
-passed=0
-failed=0
-failures=()
-
-section() { printf '\n== %s\n' "$*"; }
-ok() { passed=$((passed + 1)); printf '  PASS  %s\n' "$1"; }
-bad() {
-    failed=$((failed + 1))
-    failures+=("$1")
-    printf '  FAIL  %s\n' "$1"
-    [ -n "${2:-}" ] && printf '%s\n' "$2" | sed 's/^/          /'
-}
-
-ssh_options=(-i "$work/key" -p "$port" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
-    -o LogLevel=ERROR -o ConnectTimeout=5 -o BatchMode=yes)
-
-# Runs a command in the machine.
-g() { ssh "${ssh_options[@]}" lotus@127.0.0.1 "$@"; }
-
-# check "what is expected" command...   passes when the command in the machine succeeds.
-check() {
-    local what=$1 output
-    shift
-    if output=$(g "$@" 2>&1); then ok "$what"; else bad "$what" "$(printf '%s' "$output" | tail -n 6)"; fi
-}
-
-# check_not "what is expected" command...   passes when the command fails.
-check_not() {
-    local what=$1 output
-    shift
-    if output=$(g "$@" 2>&1); then bad "$what" "$(printf '%s' "$output" | tail -n 6)"; else ok "$what"; fi
-}
-
-plug() { python3 "$here/qmp.py" "$qmp" plug "$@" || bad "QEMU plugged in $1"; }
-unplug() { python3 "$here/qmp.py" "$qmp" unplug "$1" || bad "QEMU pulled out $1"; }
-
-lotus_log() { g "sudo lotus log 400" 2>/dev/null; }
-
-stop_machine() {
-    if [ -f "$work/qemu.pid" ]; then
-        kill "$(cat "$work/qemu.pid")" 2>/dev/null
-        rm -f "$work/qemu.pid"
-    fi
-}
-trap stop_machine EXIT
-
-wait_for_ssh() {
-    local tries=0
-    while [ "$tries" -lt "${1:-180}" ]; do
-        g true 2>/dev/null && return 0
-        tries=$((tries + 1))
-        sleep 2
-    done
-    return 1
-}
+# The machine, and the helpers to ask it questions.
+. "$here/vm-lib.sh"
 
 # ---------------------------------------------------------------- the machine
 
 section "Starting the test machine"
-for tool in qemu-system-x86_64 qemu-img cloud-localds ssh ssh-keygen python3 curl mkfs.ext4; do
-    command -v "$tool" >/dev/null 2>&1 || { echo "Missing: $tool"; exit 2; }
-done
 for file in lotus install.sh uninstall.sh lotus.service; do
     [ -f "$package/$file" ] || { echo "Missing in the release folder: $file"; exit 2; }
 done
-
-mkdir -p "$cache"
-image="$cache/$(basename "$image_url")"
-if [ ! -s "$image" ]; then
-    echo "  Downloading $(basename "$image_url")"
-    curl -fL --retry 3 -o "$image.part" "$image_url" || { echo "Could not download the image."; exit 2; }
-    mv "$image.part" "$image"
-fi
-
-rm -f "$work/disk.qcow2" "$work/key" "$work/key.pub" "$qmp"
-qemu-img create -q -f qcow2 -F qcow2 -b "$image" "$work/disk.qcow2" 8G
-ssh-keygen -q -t ed25519 -N '' -f "$work/key"
-cat > "$work/user-data" <<EOF
-#cloud-config
-users:
-  - name: lotus
-    sudo: ALL=(ALL) NOPASSWD:ALL
-    shell: /bin/bash
-    ssh_authorized_keys:
-      - $(cat "$work/key.pub")
-ssh_pwauth: false
-EOF
-printf 'instance-id: lotus-test\nlocal-hostname: lotus-test\n' > "$work/meta-data"
-cloud-localds "$work/seed.img" "$work/user-data" "$work/meta-data"
-
-mkdir -p "$work/phone"
-echo "a file on the pretend phone" > "$work/phone/photo.txt"
-
-# Three small disks to plug in as USB sticks, each with a filesystem on it.
-for n in 1 2 3; do
-    truncate -s 64M "$work/stick$n.img"
-    mkfs.ext4 -q -F "$work/stick$n.img"
-done
-
-accel="tcg"
-cpu="max"
-if [ -e /dev/kvm ]; then
-    [ -w /dev/kvm ] || sudo chmod 666 /dev/kvm 2>/dev/null
-    if [ -w /dev/kvm ]; then accel="kvm"; cpu="host"; fi
-fi
-echo "  Processor: $accel"
-
-qemu-system-x86_64 -name lotus-test -machine "q35,accel=$accel" -cpu "$cpu" -smp 2 -m 2048 \
-    -display none -serial "file:$work/console.log" \
-    -drive "if=virtio,format=qcow2,file=$work/disk.qcow2" \
-    -drive "if=virtio,format=raw,file=$work/seed.img" \
-    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=net0 \
-    -device qemu-xhci,id=xhci,p2=12,p3=4 \
-    -blockdev "driver=file,filename=$work/stick1.img,node-name=file1" -blockdev driver=raw,file=file1,node-name=disk1 \
-    -blockdev "driver=file,filename=$work/stick2.img,node-name=file2" -blockdev driver=raw,file=file2,node-name=disk2 \
-    -blockdev "driver=file,filename=$work/stick3.img,node-name=file3" -blockdev driver=raw,file=file3,node-name=disk3 \
-    -chardev null,id=nowhere -netdev user,id=net1 -audiodev none,id=silence \
-    -qmp "unix:$qmp,server=on,wait=off" -pidfile "$work/qemu.pid" -daemonize \
-    || { echo "QEMU did not start."; exit 2; }
-
-if ! wait_for_ssh 240; then
-    echo "The machine did not come up. The end of its console:"
-    tail -n 40 "$work/console.log"
-    exit 2
-fi
-g "cloud-init status --wait >/dev/null 2>&1; uname -r; . /etc/os-release; echo \$PRETTY_NAME"
+prepare_machine
+start_machine
 
 # Copies the release and the test's helper into the machine.
 copy_in() {
-    local options=(-q -i "$work/key" -P "$port" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
-    scp "${options[@]}" -r "$package" lotus@127.0.0.1:release
-    scp "${options[@]}" "$here/guest-tool.sh" lotus@127.0.0.1:t
-    scp "${options[@]}" "$here/tui-drive.py" lotus@127.0.0.1:tui-drive.py
+    scp "${scp_options[@]}" -r "$package" lotus@127.0.0.1:release
+    scp "${scp_options[@]}" "$here/guest-tool.sh" lotus@127.0.0.1:t
+    scp "${scp_options[@]}" "$here/tui-drive.py" lotus@127.0.0.1:tui-drive.py
+    # A policy file that the Windows version wrote. make-windows-policy-file.ps1 makes it.
+    scp "${scp_options[@]}" "$here/from-windows.lotuspolicy" lotus@127.0.0.1:from-windows.lotuspolicy
     g "sudo install -m 0755 t /usr/local/bin/t"
 }
 copy_in
-
-# The kernel in a cloud image comes without the drivers for USB sticks unless the extra modules are there.
-if ! g "sudo modprobe usb-storage 2>/dev/null"; then
-    echo "  Installing the kernel's extra modules for usb-storage"
-    g "sudo apt-get update -qq >/dev/null 2>&1; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq linux-modules-extra-\$(uname -r) >/dev/null 2>&1; sudo modprobe usb-storage" \
-        || echo "  usb-storage is not available. The checks on disks will fail."
-fi
+load_usb_storage
 
 # Serial numbers the test gives its devices. LOTUS writes serial numbers in capitals.
 STICK1=LOTUSSTICK1
@@ -181,6 +56,8 @@ PHONE=LOTUSPHONE1
 NETWORK=LOTUSNET1
 SOUND=LOTUSSOUND1
 CARD=LOTUSCARD1
+CLONE=LOTUSCLONE1
+HELD=LOTUSHELD1
 
 # ---------------------------------------------------------------- installing
 
@@ -409,6 +286,107 @@ check "switching the rule off lets every keyboard work again" "sudo lotus input 
 unplug k2
 g "sudo lotus untrust \"\$(t id $MOUSE)\" >/dev/null 2>&1; sudo lotus storage block --yes >/dev/null; sudo lotus usb trusted --yes >/dev/null"
 check "back to the rules of before: storage blocked, trusted only, one trusted stick" "t wait-auth $STICK2 0 && t wait-auth $SERIAL 0 && t auth $STICK1 | grep -qx 1 && t auth $KBD | grep -qx 1 && t json 'd.trusted == 1 and d.input == \"always\"'"
+
+# ---------------------------------------------------------------- a copy of a trusted device
+
+section "A device that copies a trusted one"
+# Keyboards need trust like every other device here, so that a copy has a rule to be refused by.
+g "sudo lotus input off --yes >/dev/null"
+plug q1 usb-kbd 8 serial=$CLONE
+check "a new keyboard is seen and waits for trust" "t present $CLONE && t wait-auth $CLONE 0"
+check "trusted, it works" "sudo lotus trust \"\$(t id $CLONE)\" && t wait-auth $CLONE 1 && t configured $CLONE"
+unplug q1
+sleep 2
+# QEMU's tablet reports the vendor and product ID of its keyboard. With the same
+# serial number it is, by its numbers, the keyboard that was just trusted.
+plug q2 usb-tablet 8 serial=$CLONE
+check "a tablet with the same vendor ID, product ID and serial number shows up" "t present $CLONE && sudo lotus devices | grep -q 'QEMU USB Tablet'"
+sleep 3
+check "it is not taken for the trusted keyboard and never runs" "t auth $CLONE | grep -qx 0 && t not-configured $CLONE"
+check "LOTUS says that it has the name and number of a trusted device and looks different" "sudo lotus devices | grep -q 'reports the name and number of a trusted device'"
+check "the log and the journal have it as a lookalike, under number 2103" "sudo lotus log 30 | grep -q 'LOOKALIKE' && t journal lookalike '\"LOTUS_EVENT_ID\":\"2103\"'"
+unplug q2
+sleep 2
+plug q1 usb-kbd 8 serial=$CLONE
+check "the real keyboard comes back and works at once" "t present $CLONE && t wait-auth $CLONE 1 && t configured $CLONE"
+unplug q1
+sleep 2
+plug q2 usb-tablet 8 serial=$CLONE
+check "the tablet waits again" "t present $CLONE && sleep 3 && t auth $CLONE | grep -qx 0"
+check "trusting it as well adds its look to the entry, and it works" "sudo lotus trust \"\$(t id $CLONE)\" | grep -q 'is trusted' && t wait-auth $CLONE 1 && t json 'd.trusted == 2'"
+unplug q2
+sleep 2
+plug q1 usb-kbd 8 serial=$CLONE
+check "the keyboard still works under the same entry" "t present $CLONE && t wait-auth $CLONE 1"
+g "sudo lotus untrust \"\$(t id $CLONE)\" --yes >/dev/null"
+unplug q1
+g "sudo lotus input on >/dev/null"
+check "back to the rules of before" "t wait-auth $KBD 1 && t json 'd.trusted == 1 and d.input == \"always\"'"
+
+# ---------------------------------------------------------------- nobody at the screen
+
+section "A device that is plugged in while nobody is at the screen"
+# Every other rule is switched off, so that what happens here is this rule alone.
+g "sudo lotus usb allow >/dev/null; sudo lotus storage allow >/dev/null"
+check "with storage and other devices allowed, everything works" "t wait-auth $STICK2 1 && t wait-auth $SERIAL 1"
+check "the rule is switched on and the status says so" "sudo lotus hold on && sudo lotus status | grep -q 'WHILE LOCKED'"
+check "nobody is signed in at the machine's own console, and the daemon knows" "! t seat-session && t wait-json 'd.holdWhileLocked and d.session == \"away\"'"
+g "sudo dmesg -C"
+plug w1 usb-mouse 8 serial=$HELD
+check "a mouse that is plugged in now is seen" "t present $HELD"
+check "it is switched off" "t wait-auth $HELD 0 && t not-configured $HELD"
+check "LOTUS lists it as pending and says why" "sudo lotus devices | grep -B1 $HELD | grep -q 'PENDING' && sudo lotus devices | grep -q 'plugged in while nobody was at this computer'"
+check "what was connected before still works" "t auth $KBD | grep -qx 1 && t auth $STICK1 | grep -qx 1 && t auth $STICK2 | grep -qx 1 && t auth $SERIAL | grep -qx 1"
+check "the journal has the block with its reason" "t journal blocked 'while nobody was at this computer'"
+check "someone signs in at the console, and the daemon sees it" "t sign-in && t wait-json 'd.session == \"present\"' 20"
+sleep 4
+check "that does not switch the mouse on" "t auth $HELD | grep -qx 0 && sudo lotus devices | grep -B1 $HELD | grep -q 'PENDING'"
+unplug w1
+sleep 3
+plug w1 usb-mouse 8 serial=$HELD
+check "plugged in again with someone there, it works" "t present $HELD && t wait-auth $HELD 1 && t configured $HELD"
+unplug w1
+sleep 3
+# A desktop tells the login manager when its screen locks. Here the test does that.
+if g "t lock-screen true" >/dev/null 2>&1; then
+    check "with the screen locked the daemon says nobody is there" "t wait-json 'd.session == \"away\"' 20"
+    plug w1 usb-mouse 8 serial=$HELD
+    check "a mouse plugged in behind the locked screen is switched off" "t present $HELD && t wait-auth $HELD 0"
+    check "the screen is unlocked, and the daemon sees it" "t lock-screen false && t wait-json 'd.session == \"present\"' 20"
+    sleep 4
+    check "unlocking does not switch the mouse on" "t auth $HELD | grep -qx 0"
+    check "trusting it does" "sudo lotus trust \"\$(t id $HELD)\" && t wait-auth $HELD 1"
+    g "sudo lotus untrust \"\$(t id $HELD)\" --yes >/dev/null"
+    unplug w1
+else
+    echo "    the login manager takes no lock hint for a session on a text console, so the locked screen itself is left to the unit tests"
+fi
+check "the person signs out again, and the daemon says nobody is there" "t sign-out && t wait-json 'd.session == \"away\"' 20"
+g "sudo lotus hold off >/dev/null; sudo lotus storage block --yes >/dev/null; sudo lotus usb trusted --yes >/dev/null"
+check "back to the rules of before" "t wait-auth $STICK2 0 && t wait-auth $SERIAL 0 && t auth $STICK1 | grep -qx 1 && t json 'd.trusted == 1 and not d.holdWhileLocked'"
+
+# ---------------------------------------------------------------- the policy as a file
+
+section "The policy as a file"
+g "printf 'vm passphrase 1234\n' > pass.txt; printf 'another passphrase\n' > wrong.txt; printf 'made on windows 2026\n' > winpass.txt"
+check "export writes a file that only root can read" "sudo lotus export /root/policy.lotuspolicy --passphrase-file pass.txt | grep -q 'was written' && [ \"\$(sudo stat -c '%a %U' /root/policy.lotuspolicy)\" = '600 root' ]"
+check "the file is not text and names no device" "sudo test -s /root/policy.lotuspolicy && ! sudo grep -aqiE 'armed|trusted|VID_|$STICK1' /root/policy.lotuspolicy"
+check "a passphrase that is too short writes nothing" "printf 'short\n' > short.txt; ! sudo lotus export /root/short.lotuspolicy --passphrase-file short.txt >/dev/null 2>&1 && ! sudo test -e /root/short.lotuspolicy"
+g "sudo lotus untrust \"\$(t id $STICK1)\" --yes >/dev/null"
+check "the trusted stick is taken off the list and switched off" "t wait-auth $STICK1 0 && t json 'd.trusted == 0'"
+check_not "from a script an import asks first, and without an answer nothing happens" "sudo lotus import /root/policy.lotuspolicy --passphrase-file pass.txt </dev/null"
+check "nothing changed" "t json 'd.trusted == 0' && t auth $STICK1 | grep -qx 0"
+check "a wrong passphrase opens nothing" "sudo lotus import /root/policy.lotuspolicy --passphrase-file wrong.txt --yes 2>&1 | grep -q 'passphrase is wrong' && t json 'd.trusted == 0'"
+check "a file with one changed byte is refused" "sudo cp /root/policy.lotuspolicy /root/changed.lotuspolicy && printf 'X' | sudo dd of=/root/changed.lotuspolicy bs=1 seek=200 conv=notrunc 2>/dev/null && ! sudo lotus import /root/changed.lotuspolicy --passphrase-file pass.txt --yes >/dev/null 2>&1 && t json 'd.trusted == 0'"
+check "with the right passphrase the policy is back, and the stick with it" "sudo lotus import /root/policy.lotuspolicy --passphrase-file pass.txt --yes | grep -q 'in force' && t json 'd.trusted == 1 and d.storage == \"block\" and d.usb == \"block\"' && t wait-auth $STICK1 1"
+# A stick the Windows file names, by the serial number the test gives it.
+plug x4 usb-storage 9 drive=disk3 serial=$STICK4
+check "a stick nobody trusted here is blocked" "t present $STICK4 && sleep 2 && t auth $STICK4 | grep -qx 0"
+check "a policy file that was written on Windows opens here" "sudo lotus import from-windows.lotuspolicy --passphrase-file winpass.txt --trusted-only --yes | grep -q 'adds 2 entries' && sudo lotus trusted | grep -q 'A stick trusted on Windows'"
+check "the stick it names works, and the switches of this computer stayed" "t wait-auth $STICK4 1 && t json 'd.trusted == 3 and d.storage == \"block\" and not d.holdWhileLocked'"
+g "sudo lotus untrust \"\$(t id $STICK4)\" --yes >/dev/null; sudo lotus untrust VID_0403 --yes >/dev/null"
+unplug x4
+check "back to the rules of before" "t json 'd.trusted == 1' && t auth $STICK1 | grep -qx 1"
 
 # ---------------------------------------------------------------- other kinds
 
@@ -691,13 +669,4 @@ else
     bad "the machine starts from the USB disk" "$(tail -n 30 "$work/console.log")"
 fi
 
-# ---------------------------------------------------------------- result
-
-section "Result"
-printf '  %d passed, %d failed\n' "$passed" "$failed"
-if [ "$failed" -gt 0 ]; then
-    printf '  Failed:\n'
-    for name in "${failures[@]}"; do printf '    %s\n' "$name"; done
-    exit 1
-fi
-exit 0
+finish

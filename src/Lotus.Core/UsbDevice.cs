@@ -70,6 +70,19 @@ namespace Lotus.Core
         /// right even while the device is switched off.
         /// </summary>
         public bool Described;
+        /// <summary>
+        /// What the device looks like beyond its name and number, boiled down to
+        /// one value (see UsbFingerprint). Empty when its descriptors could not be
+        /// read, and for hubs, which report themselves differently on a slow port.
+        /// </summary>
+        public string Fingerprint = "";
+        /// <summary>
+        /// One of its functions says it is a keyboard or a mouse, in the way a
+        /// computer's firmware asks for before any driver is loaded. A headset
+        /// with buttons and a light controller are input devices too, but nobody
+        /// can type a password or click a button with them.
+        /// </summary>
+        public bool KeyboardOrMouse;
         public DeviceKinds Kinds;
         public string Location = "";
 

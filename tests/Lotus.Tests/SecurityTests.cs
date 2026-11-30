@@ -1137,6 +1137,8 @@ namespace Lotus.Tests
         private TimeSpan ahead = TimeSpan.Zero;
         /// <summary>Whether the computer has a keyboard or mouse that is not a USB device, like a laptop has.</summary>
         private bool otherInput;
+        /// <summary>Whether someone is at the computer, as the service is told.</summary>
+        private SessionState sessionNow = SessionState.Present;
 
         public GuardWorkerTests()
         {
@@ -1169,7 +1171,8 @@ namespace Lotus.Tests
                 TakeResetRequest = () => setupAskedForReset,
                 SystemLog = systemLog,
                 Clock = () => DateTime.UtcNow + ahead,
-                OtherInputWorks = () => otherInput
+                OtherInputWorks = () => otherInput,
+                Session = () => sessionNow
             });
             worker.StopRequested += purpose => { lock (stops) stops.Add(purpose); };
             worker.Start();
@@ -1790,6 +1793,503 @@ namespace Lotus.Tests
             }
         }
 #endif
+
+        [Fact]
+        public void A_working_headset_or_light_controller_does_not_count_as_something_to_type_with()
+        {
+            // A desktop as they are sold: a light controller built into the board, a trusted headset
+            // with buttons, and a keyboard nobody has approved. Both of the first two are input
+            // devices and both work, but nobody can type a password with either.
+            UsbDevice lights = Devices.Headset();
+            lights.InstanceId = @"USB\VID_0B05&PID_19AF\9876543210";
+            lights.Name = "AURA LED Controller";
+            lights.BuiltIn = true;
+            lights.Kinds = DeviceKinds.Input | DeviceKinds.Other;
+            bus.Plug(lights);
+            bus.Plug(Devices.Headset());
+            bus.Plug(Devices.Keyboard());
+            GuardClient client = Start();
+            Policy policy = ApproveNew();
+            policy.AddTrust(TrustEntry.ForDevice(Devices.Headset()));
+            Assert.True(client.Apply(Json(policy)).Ok);
+            Assert.True(Eventually(() => OnBus(Devices.KeyboardId).IsOff));
+            Assert.False(OnBus(Devices.HeadsetId).IsOff);
+            Assert.False(OnBus(lights.InstanceId).IsOff);
+
+            ahead = GuardWorker.NoInputHold + TimeSpan.FromSeconds(5);
+            worker.Kick();
+            Assert.True(Eventually(() => LetIn(client).Count == 1 && !OnBus(Devices.KeyboardId).IsOff));
+            Assert.Equal(Devices.KeyboardId, LetIn(client).Single().Id);
+        }
+
+        [Fact]
+        public void A_keyboard_is_let_in_before_another_input_device_whatever_their_names()
+        {
+            // The other device sorts first by its ID and is a plain input device too.
+            UsbDevice gadget = Devices.Mouse();
+            gadget.InstanceId = @"USB\VID_0001&PID_0001\5&CC3F949&0&1";
+            gadget.Vid = "0001";
+            gadget.Pid = "0001";
+            gadget.Name = "USB Input Device";
+            gadget.KeyboardOrMouse = false;
+            bus.Plug(gadget);
+            bus.Plug(Devices.Keyboard());
+            GuardClient client = Start();
+            Assert.True(client.Apply(Json(ApproveNew())).Ok);
+            Assert.True(Eventually(() => OnBus(Devices.KeyboardId).IsOff && OnBus(gadget.InstanceId).IsOff));
+
+            ahead = GuardWorker.NoInputHold + TimeSpan.FromSeconds(5);
+            worker.Kick();
+            Assert.True(Eventually(() => LetIn(client).Count == 1));
+            Assert.Equal(Devices.KeyboardId, LetIn(client).Single().Id);
+            Thread.Sleep(500);
+            Assert.True(OnBus(gadget.InstanceId).IsOff);
+            Assert.Single(LetIn(client));
+        }
+
+        // ---------- new devices wait while the computer is locked ----------
+
+        private static Policy HoldWhileLocked()
+        {
+            return new Policy { Armed = true, HoldWhileLocked = true };
+        }
+
+        /// <summary>A computer with its keyboard, the rule on, and one full look at the devices behind it.</summary>
+        private GuardClient StartWithTheRule(Policy policy = null)
+        {
+            bus.Plug(Devices.Keyboard());
+            GuardClient client = Start();
+            Assert.True(client.Apply(Json(policy ?? HoldWhileLocked())).Ok);
+            worker.Kick();
+            Thread.Sleep(400);
+            return client;
+        }
+
+        private void PlugIn(UsbDevice device)
+        {
+            bus.Plug(device);
+            worker.NotifyArrival(device.InstanceId);
+        }
+
+        private void Unplug(string id)
+        {
+            bus.Unplug(id);
+            worker.Kick();
+            Thread.Sleep(400);
+        }
+
+        private void LetTimePass()
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                worker.Kick();
+                Thread.Sleep(150);
+            }
+        }
+
+        [Fact]
+        public void A_device_plugged_in_while_the_computer_is_locked_is_switched_off_and_stays_off()
+        {
+            GuardClient client = StartWithTheRule();
+            sessionNow = SessionState.Away;
+            PlugIn(Devices.Stick());
+            Assert.True(Eventually(() => OnBus(Devices.StickId).IsOff));
+            // What was there before is left alone.
+            Assert.False(OnBus(Devices.KeyboardId).IsOff);
+
+            // The device is switched off a moment before the line about it is written.
+            Assert.True(Eventually(() => Events().Any(e => e.Type == EventTypes.Blocked)));
+            LotusEvent blocked = Events().Single(e => e.Type == EventTypes.Blocked);
+            Assert.Equal(Devices.StickId, blocked.DeviceId);
+            Assert.Contains("was blocked because " + PolicyEngine.HeldPhrase, blocked.Message);
+            Assert.Equal("away", Lotus.Core.Json.GetString(client.Read().Data, "session", ""));
+
+            // Unlocking does not switch it on. Someone has to decide.
+            sessionNow = SessionState.Present;
+            LetTimePass();
+            Assert.True(OnBus(Devices.StickId).IsOff);
+            Assert.Equal("present", Lotus.Core.Json.GetString(client.Read().Data, "session", ""));
+            DeviceStatus shown = DeviceView.Resolve(client.Read().ReadPolicy(), OnBus(Devices.StickId),
+                client.Read().ReadLedger(), TimeSpan.MaxValue);
+            Assert.Equal(Reason.HeldWhileLocked, shown.Decision.Reason);
+            Assert.StartsWith("Waiting, because it was plugged in while nobody was at this computer.",
+                PolicyEngine.Explain(shown.Decision, client.Read().ReadPolicy()));
+
+            // Trusting it is one way to decide.
+            Policy next = client.Read().ReadPolicy();
+            next.AddTrust(TrustEntry.ForDevice(Devices.Stick()));
+            Assert.True(client.Apply(Json(next)).Ok);
+            Assert.True(Eventually(() => !OnBus(Devices.StickId).IsOff));
+            Assert.True(Eventually(() => Events().Any(e => e.Type == EventTypes.Released && e.DeviceId == Devices.StickId)));
+        }
+
+        [Fact]
+        public void Plugging_it_in_again_with_someone_there_ends_the_hold()
+        {
+            StartWithTheRule();
+            sessionNow = SessionState.Away;
+            PlugIn(Devices.Stick());
+            Assert.True(Eventually(() => OnBus(Devices.StickId).IsOff));
+
+            // Pulled out and put back while the screen is still locked: held again.
+            Unplug(Devices.StickId);
+            PlugIn(Devices.Stick());
+            Assert.True(Eventually(() => OnBus(Devices.StickId).IsOff));
+
+            sessionNow = SessionState.Present;
+            Unplug(Devices.StickId);
+            PlugIn(Devices.Stick());
+            LetTimePass();
+            Assert.False(OnBus(Devices.StickId).IsOff);
+        }
+
+        [Fact]
+        public void A_device_plugged_in_with_someone_there_works_and_keeps_working_when_the_screen_is_locked()
+        {
+            StartWithTheRule();
+            PlugIn(Devices.Stick());
+            LetTimePass();
+            Assert.False(OnBus(Devices.StickId).IsOff);
+
+            sessionNow = SessionState.Away;
+            LetTimePass();
+            Assert.False(OnBus(Devices.StickId).IsOff);
+            Assert.False(OnBus(Devices.KeyboardId).IsOff);
+            Assert.DoesNotContain(Events(), e => e.Type == EventTypes.Blocked);
+        }
+
+        [Fact]
+        public void A_trusted_device_is_not_held()
+        {
+            Policy policy = HoldWhileLocked();
+            policy.AddTrust(TrustEntry.ForDevice(Devices.Stick()));
+            StartWithTheRule(policy);
+            sessionNow = SessionState.Away;
+            PlugIn(Devices.Stick());
+            LetTimePass();
+            Assert.False(OnBus(Devices.StickId).IsOff);
+        }
+
+        [Fact]
+        public void What_comes_back_after_sleep_is_not_new_but_something_else_in_its_place_is()
+        {
+            bus.Plug(KeyboardThatLooks(RealLook));
+            bus.Plug(Devices.Mouse());
+            GuardClient client = Start();
+            Assert.True(client.Apply(Json(HoldWhileLocked())).Ok);
+            worker.Kick();
+            Thread.Sleep(400);
+
+            // The computer wakes up locked and reports its keyboard as if it had just been plugged in.
+            sessionNow = SessionState.Away;
+            Unplug(Devices.KeyboardId);
+            PlugIn(KeyboardThatLooks(RealLook));
+            LetTimePass();
+            Assert.False(OnBus(Devices.KeyboardId).IsOff);
+
+            // Someone swaps it for another device in the same port. Same number, another look.
+            Unplug(Devices.KeyboardId);
+            PlugIn(KeyboardThatLooks(CopyLook));
+            Assert.True(Eventually(() => OnBus(Devices.KeyboardId).IsOff));
+            // The mouse still works, so the swapped device is not let in for want of something to click with.
+            ahead = TimeSpan.FromMinutes(5);
+            LetTimePass();
+            Assert.True(OnBus(Devices.KeyboardId).IsOff);
+            Assert.Empty(LetIn(client));
+        }
+
+        [Fact]
+        public void A_keyboard_that_is_needed_to_unlock_the_computer_is_let_in_after_a_while()
+        {
+            // A desktop whose only keyboard broke while it was locked.
+            GuardClient client = Start();
+            Assert.True(client.Apply(Json(HoldWhileLocked())).Ok);
+            worker.Kick();
+            Thread.Sleep(400);
+            sessionNow = SessionState.Away;
+            PlugIn(Devices.Keyboard());
+            Assert.True(Eventually(() => OnBus(Devices.KeyboardId).IsOff));
+            LetTimePass();
+            Assert.Empty(LetIn(client));
+
+            ahead = GuardWorker.NoInputHold + TimeSpan.FromSeconds(5);
+            worker.Kick();
+            Assert.True(Eventually(() => LetIn(client).Count == 1 && !OnBus(Devices.KeyboardId).IsOff));
+            Assert.True(Eventually(() => Events().Any(e => e.Type == EventTypes.InputLetIn && e.DeviceId == Devices.KeyboardId)));
+
+            // A stick that arrives in the same state is not let in that way.
+            PlugIn(Devices.Stick());
+            Assert.True(Eventually(() => OnBus(Devices.StickId).IsOff));
+            LetTimePass();
+            Assert.True(OnBus(Devices.StickId).IsOff);
+            Assert.Single(LetIn(client));
+        }
+
+        [Fact]
+        public void With_another_keyboard_working_a_held_one_stays_held()
+        {
+            GuardClient client = StartWithTheRule();
+            sessionNow = SessionState.Away;
+            PlugIn(Devices.Mouse());
+            Assert.True(Eventually(() => OnBus(Devices.MouseId).IsOff));
+            ahead = TimeSpan.FromMinutes(10);
+            LetTimePass();
+            Assert.True(OnBus(Devices.MouseId).IsOff);
+            Assert.Empty(LetIn(client));
+        }
+
+        [Fact]
+        public void Turning_the_rule_off_or_disarming_lets_a_held_device_work()
+        {
+            foreach (bool disarm in new[] { false, true })
+            {
+                sessionNow = SessionState.Present;
+                GuardClient client = StartWithTheRule();
+                sessionNow = SessionState.Away;
+                PlugIn(Devices.Stick());
+                Assert.True(Eventually(() => OnBus(Devices.StickId).IsOff));
+
+                Policy next = client.Read().ReadPolicy();
+                if (disarm) next.Armed = false;
+                else next.HoldWhileLocked = false;
+                Assert.True(client.Apply(Json(next)).Ok);
+                Assert.True(Eventually(() => !OnBus(Devices.StickId).IsOff));
+                bus.Unplug(Devices.StickId);
+                bus.Unplug(Devices.KeyboardId);
+            }
+        }
+
+        [Fact]
+        public void Without_the_rule_and_without_an_answer_nothing_is_held()
+        {
+            // The rule is off.
+            bus.Plug(Devices.Keyboard());
+            GuardClient client = Start();
+            Assert.True(client.Apply(Json(new Policy { Armed = true })).Ok);
+            LetTimePass();
+            sessionNow = SessionState.Away;
+            PlugIn(Devices.Stick());
+            LetTimePass();
+            Assert.False(OnBus(Devices.StickId).IsOff);
+            Assert.Equal("unknown", Lotus.Core.Json.GetString(client.Read().Data, "session", ""));
+
+            // The rule is on, but the system cannot say whether someone is there.
+            Unplug(Devices.StickId);
+            sessionNow = SessionState.Unknown;
+            Assert.True(client.Apply(Json(HoldWhileLocked())).Ok);
+            LetTimePass();
+            PlugIn(Devices.Stick());
+            LetTimePass();
+            Assert.False(OnBus(Devices.StickId).IsOff);
+        }
+
+        [Fact]
+        public void A_device_another_rule_blocks_keeps_that_reason()
+        {
+            Policy policy = HoldWhileLocked();
+            policy.Storage = StorageMode.Block;
+            StartWithTheRule(policy);
+            sessionNow = SessionState.Away;
+            PlugIn(Devices.Stick());
+            Assert.True(Eventually(() => OnBus(Devices.StickId).IsOff));
+            Assert.True(Eventually(() => Events().Any(e => e.Type == EventTypes.Blocked)));
+            LotusEvent blocked = Events().Single(e => e.Type == EventTypes.Blocked);
+            Assert.Contains("removable storage is blocked", blocked.Message);
+            Assert.DoesNotContain(PolicyEngine.HeldPhrase, blocked.Message);
+        }
+
+        [Fact]
+        public void A_held_device_is_still_held_after_the_service_starts_again()
+        {
+            GuardClient client = StartWithTheRule();
+            sessionNow = SessionState.Away;
+            PlugIn(Devices.Stick());
+            Assert.True(Eventually(() => OnBus(Devices.StickId).IsOff));
+
+            sessionNow = SessionState.Present;
+            client = Start();
+            LetTimePass();
+            Assert.True(OnBus(Devices.StickId).IsOff);
+            Assert.Equal(Reason.HeldWhileLocked, client.Read().ReadLedger().Get(Devices.StickId).Reason);
+        }
+
+        [Fact]
+        public void The_rule_is_part_of_the_policy_that_is_saved_and_shown()
+        {
+            Policy policy = HoldWhileLocked();
+            Assert.Contains("\"holdWhileLocked\": true", policy.ToJson());
+            Assert.True(Policy.FromJson(policy.ToJson()).HoldWhileLocked);
+            Assert.False(Policy.FromJson(new Policy { Armed = true }.ToJson()).HoldWhileLocked);
+            Assert.False(Policy.FromJson("{\"armed\":true}").HoldWhileLocked);
+            Assert.False(policy.SettingsEqual(new Policy { Armed = true }));
+            Assert.True(policy.Clone().HoldWhileLocked);
+            Assert.Contains("new devices wait while the computer is locked", GuardWorker.Summarize(policy));
+            Assert.DoesNotContain("locked", GuardWorker.Summarize(new Policy { Armed = true }));
+            Assert.Throws<FormatException>(() => Policy.FromJson("{\"holdWhileLocked\":\"yes\"}"));
+        }
+
+        // ---------- a device that copies a trusted one ----------
+
+        private const string RealLook = "A1-0123456789ABCDEF0123456789ABCDEF";
+        private const string CopyLook = "A1-FEDCBA9876543210FEDCBA9876543210";
+
+        private static UsbDevice KeyboardThatLooks(string look)
+        {
+            UsbDevice keyboard = Devices.Keyboard();
+            keyboard.Fingerprint = look;
+            return keyboard;
+        }
+
+        private TrustEntry KeyboardEntry(GuardClient client)
+        {
+            return client.Read().ReadPolicy().Trusted.Single(e => e.Id == "VID_1A2C&PID_2D23");
+        }
+
+        [Fact]
+        public void A_copy_of_a_trusted_keyboard_is_switched_off_and_reported_once()
+        {
+            bus.Plug(KeyboardThatLooks(RealLook));
+            bus.Plug(Devices.Mouse());
+            GuardClient client = Start();
+            Policy policy = ApproveNew();
+            policy.AddTrust(TrustEntry.ForModel(KeyboardThatLooks(RealLook)));
+            policy.AddTrust(TrustEntry.ForModel(Devices.Mouse()));
+            Assert.True(client.Apply(Json(policy)).Ok);
+            worker.Kick();
+            Thread.Sleep(400);
+            Assert.False(OnBus(Devices.KeyboardId).IsOff);
+
+            // The keyboard is swapped for a stick that was told to use its vendor and product ID.
+            bus.Unplug(Devices.KeyboardId);
+            worker.Kick();
+            Thread.Sleep(300);
+            bus.Plug(KeyboardThatLooks(CopyLook));
+            worker.NotifyArrival(Devices.KeyboardId);
+            Assert.True(Eventually(() => OnBus(Devices.KeyboardId).IsOff));
+
+            Assert.True(Eventually(() => Events().Any(e => e.Type == EventTypes.Lookalike)));
+            LotusEvent reported = Events().Single(e => e.Type == EventTypes.Lookalike);
+            Assert.Equal(Devices.KeyboardId, reported.DeviceId);
+            Assert.Contains("VID_1A2C&PID_2D23", reported.Message);
+            Assert.Contains("does not look like the device that was trusted", reported.Message);
+            Assert.True(Eventually(() => Events().Any(e => e.Type == EventTypes.Blocked && e.DeviceId == Devices.KeyboardId &&
+                                                           e.Message.Contains("does not look like that device"))));
+            Assert.True(Eventually(() => systemLog.Snapshot().Any(e => EventIds.For(e.Type) == EventIds.Lookalike)));
+
+            // It stays off, it is not let in while the mouse works, and it is not reported again.
+            ahead = TimeSpan.FromMinutes(5);
+            for (int i = 0; i < 4; i++)
+            {
+                worker.Kick();
+                Thread.Sleep(150);
+            }
+            Assert.True(OnBus(Devices.KeyboardId).IsOff);
+            Assert.Single(Events(), e => e.Type == EventTypes.Lookalike);
+            Assert.Equal(new[] { RealLook }, KeyboardEntry(client).Looks);
+
+            // The real keyboard comes back and works at once.
+            bus.Unplug(Devices.KeyboardId);
+            worker.Kick();
+            Thread.Sleep(300);
+            bus.Plug(KeyboardThatLooks(RealLook));
+            worker.NotifyArrival(Devices.KeyboardId);
+            Thread.Sleep(500);
+            Assert.False(OnBus(Devices.KeyboardId).IsOff);
+        }
+
+        [Fact]
+        public void Trusting_the_changed_device_again_switches_it_back_on()
+        {
+            bus.Plug(KeyboardThatLooks(CopyLook));
+            bus.Plug(Devices.Mouse());
+            GuardClient client = Start();
+            Policy policy = ApproveNew();
+            policy.AddTrust(TrustEntry.ForModel(KeyboardThatLooks(RealLook)));
+            policy.AddTrust(TrustEntry.ForModel(Devices.Mouse()));
+            Assert.True(client.Apply(Json(policy)).Ok);
+            Assert.True(Eventually(() => OnBus(Devices.KeyboardId).IsOff));
+
+            // What the app does when someone presses "trust" on the device: the entry takes the new look as well.
+            Policy next = client.Read().ReadPolicy();
+            Assert.True(next.AddTrust(TrustEntry.ForModel(KeyboardThatLooks(CopyLook))));
+            Assert.True(client.Apply(Json(next)).Ok);
+            Assert.True(Eventually(() => !OnBus(Devices.KeyboardId).IsOff));
+            Assert.Equal(new[] { RealLook, CopyLook }, KeyboardEntry(client).Looks);
+        }
+
+        [Fact]
+        public void An_entry_from_an_earlier_version_gets_its_look_the_first_time_the_device_is_seen()
+        {
+            bus.Plug(KeyboardThatLooks(RealLook));
+            GuardClient client = Start();
+            // Disarmed, as LOTUS starts: the look is remembered all the same.
+            var policy = new Policy();
+            policy.AddTrust(TrustEntry.ForModel(Devices.Keyboard()));
+            Assert.Empty(policy.Trusted.Single().Looks);
+            Assert.True(client.Apply(Json(policy)).Ok);
+
+            Assert.True(Eventually(() => KeyboardEntry(client).Looks.Count == 1));
+            Assert.Equal(new[] { RealLook }, KeyboardEntry(client).Looks);
+            Assert.True(Eventually(() => Events().Any(e => e.Message.Contains("now remembers what"))));
+            LotusEvent noted = Events().Single(e => e.Type == EventTypes.PolicyChanged && e.Message.Contains("now remembers what"));
+            Assert.Contains("USB Keyboard", noted.Message);
+
+            // From then on a copy stands out, and the entry is not widened by it.
+            Assert.True(client.Apply(Json(new Func<Policy>(() =>
+            {
+                Policy armed = client.Read().ReadPolicy();
+                armed.Armed = true;
+                armed.Input = InputRule.Approve;
+                return armed;
+            })())).Ok);
+            bus.Unplug(Devices.KeyboardId);
+            worker.Kick();
+            Thread.Sleep(300);
+            bus.Plug(KeyboardThatLooks(CopyLook));
+            worker.NotifyArrival(Devices.KeyboardId);
+            Assert.True(Eventually(() => OnBus(Devices.KeyboardId).IsOff));
+            Thread.Sleep(400);
+            Assert.Equal(new[] { RealLook }, KeyboardEntry(client).Looks);
+        }
+
+        [Fact]
+        public void Two_units_of_a_model_that_are_connected_together_are_both_remembered()
+        {
+            UsbDevice first = KeyboardThatLooks(RealLook);
+            UsbDevice second = KeyboardThatLooks(CopyLook);
+            second.InstanceId = @"USB\VID_1A2C&PID_2D23\5&CC3F949&0&9";
+            bus.Plug(first);
+            bus.Plug(second);
+            GuardClient client = Start();
+            Policy policy = ApproveNew();
+            policy.AddTrust(TrustEntry.ForModel(Devices.Keyboard()));
+            Assert.True(client.Apply(Json(policy)).Ok);
+
+            Assert.True(Eventually(() => KeyboardEntry(client).Looks.Count == 2));
+            Assert.Equal(new[] { RealLook, CopyLook }.OrderBy(x => x), KeyboardEntry(client).Looks.OrderBy(x => x));
+            Assert.False(OnBus(first.InstanceId).IsOff);
+            Assert.False(OnBus(second.InstanceId).IsOff);
+        }
+
+        [Fact]
+        public void An_entry_made_by_hand_and_an_entry_for_a_whole_vendor_are_left_without_a_look()
+        {
+            bus.Plug(KeyboardThatLooks(RealLook));
+            bus.Plug(Devices.Mouse());
+            GuardClient client = Start();
+            var policy = new Policy { Armed = true, Pnp = PnpMode.Block, Input = InputRule.Trusted };
+            TrustEntry.TryParse(TrustKind.Model, "1A2C:2D23", null, out TrustEntry typed, out _);
+            policy.AddTrust(typed);
+            policy.AddTrust(new TrustEntry { Kind = TrustKind.Vendor, Id = "VID_046D", Name = "Logitech" });
+            Assert.True(client.Apply(Json(policy)).Ok);
+            for (int i = 0; i < 4; i++)
+            {
+                worker.Kick();
+                Thread.Sleep(150);
+            }
+            Assert.All(client.Read().ReadPolicy().Trusted, e => Assert.Empty(e.Looks));
+            Assert.DoesNotContain(Events(), e => e.Message.Contains("now remembers what"));
+        }
 
         [Fact]
         public void The_status_file_says_whether_LOTUS_is_armed_and_nothing_about_the_policy()

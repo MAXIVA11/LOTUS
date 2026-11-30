@@ -1,0 +1,32 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
+
+PackageIdentifier: MAXIVA11.LOTUS
+PackageVersion: 1.7.0
+PackageLocale: en-US
+Publisher: LOTUS project
+PublisherUrl: https://github.com/MAXIVA11
+PublisherSupportUrl: https://github.com/MAXIVA11/LOTUS/issues
+Author: MAXIVA11
+PackageName: LOTUS
+PackageUrl: https://github.com/MAXIVA11/LOTUS
+License: MIT
+LicenseUrl: https://github.com/MAXIVA11/LOTUS/blob/v1.7.0/LICENSE
+Copyright: Copyright (c) 2026 MAXIVA11
+ShortDescription: Offline USB device control. Removable storage can be allowed, made read-only or blocked, and other USB devices can be limited to a trusted list.
+Description: |-
+  LOTUS decides which USB devices are allowed to work on a computer. You pick a policy in the app and a Windows service enforces it.
+  Removable storage, which covers USB drives, external disks, card readers, phones and cameras, can be allowed, made read-only or blocked.
+  Every other USB device can be allowed or limited to a trusted list, and new keyboards and mice can be made to wait for approval.
+  The policy is kept in an encrypted store on the computer. LOTUS works offline.
+  Nothing is blocked after installation. LOTUS stays disarmed until you choose a policy and switch it on.
+Tags:
+- badusb
+- device-control
+- endpoint-security
+- removable-storage
+- security
+- usb
+- usb-security
+ReleaseNotesUrl: https://github.com/MAXIVA11/LOTUS/releases/tag/v1.7.0
+ManifestType: defaultLocale
+ManifestVersion: 1.28.0

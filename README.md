@@ -37,11 +37,14 @@ Most of this page describes the Windows version. [Linux](#linux) has a section o
 | Removable storage | Allow, Read-only, Block | USB drives, external disks, card readers, phones and cameras |
 | PnP devices | Allow, Trusted only | Keyboards, mice, headsets, network and Bluetooth adapters, printers, hubs and anything else on USB |
 | Keyboards and mice | Always work, Approve new, Trusted only | Every device that can act as a keyboard or mouse, under either choice for PnP devices |
+| While the PC is locked | Off, Hold new devices | Every device that is plugged in while the screen is locked or nobody is signed in |
 | Trusted list | One device, a whole model or a whole vendor | Devices on the list are never blocked |
 
 A device you trust as "this device" is matched by its serial number. A device you trust as "whole model" is matched by vendor and product ID, so every unit of that model works. A "whole vendor" entry is matched by the vendor ID alone and covers everything that vendor makes.
 
-A new installation starts like this: disarmed, removable storage on Allow, PnP devices on Allow, keyboards and mice on Always work, "Refuse new devices before they start" not ticked, and an empty trusted list.
+When you trust a device that is plugged in, LOTUS also remembers what the device looks like beyond those numbers. A device that reports the same vendor ID, product ID and serial number and looks different is not treated as the trusted one. See [A device that copies a trusted one](#a-device-that-copies-a-trusted-one).
+
+A new installation starts like this: disarmed, removable storage on Allow, PnP devices on Allow, keyboards and mice on Always work, "Refuse new devices before they start" and "Hold new devices while this PC is locked" not ticked, and an empty trusted list.
 
 - Setup blocks nothing. LOTUS stays disarmed until you choose a policy and switch it on.
 - Before a policy is applied, LOTUS lists the connected devices it would switch off.
@@ -82,6 +85,14 @@ tar -xzf lotus-*-linux-x64.tar.gz
 cd lotus-*-linux-x64
 sudo ./install.sh
 ```
+
+On Debian and Ubuntu there is a package as well. Download `lotus-usb_<version>_amd64.deb` from the same page.
+
+```sh
+sudo apt install ./lotus-usb_*_amd64.deb
+```
+
+It holds the same program. `sudo apt remove lotus-usb` takes it away again.
 
 ```sh
 sudo lotus
@@ -161,10 +172,51 @@ When you switch to Approve new, LOTUS offers to put the keyboards and mice that 
 
 Approve new covers every device with an input function, also a headset with buttons or a stick that is a keyboard as well, because any of them can type. A device built into the computer does not wait.
 
-Approve new cannot lock you out for good. If no keyboard and no mouse works at all, LOTUS waits 15 seconds and then lets one waiting input device in. It is marked NOT APPROVED, the activity log says so, and it waits again as soon as an approved keyboard or mouse works. A laptop's own keyboard and a keyboard on Bluetooth count as working, so on a laptop nothing is let in this way.
+Approve new cannot lock you out for good. If no keyboard and no mouse works at all, LOTUS waits 15 seconds and then lets one waiting input device in. It is marked NOT APPROVED, the activity log says so, and it waits again as soon as an approved keyboard or mouse works. A laptop's own keyboard and a keyboard on Bluetooth count as working, so on a laptop nothing is let in this way. A headset with buttons or a light controller does not count, because nobody can type or click with it.
 
 > [!WARNING]
 > Choose Trusted only for keyboards and mice only on a computer where nobody should ever plug in a new one, and trust your own keyboard and mouse first. It has no safety net. If it goes wrong, see [If you lock yourself out](#if-you-lock-yourself-out).
+
+### A device that copies a trusted one
+
+Vendor ID, product ID and serial number are the three values that keystroke injection tools let their user type in. A stick that is set to the IDs of your keyboard would pass for your keyboard if those were all LOTUS compared.
+
+LOTUS therefore keeps a fingerprint with every trust entry it makes from a connected device. The fingerprint is made from the rest of what the device reports about itself: the version of the product, which text fields it has, which kinds of function it has, and for a keyboard, mouse or other input device how that function is built. A device that shows up with the IDs of a trust entry and another fingerprint is not covered by that entry.
+
+- Under Approve new or Trusted only such a device is switched off like any device nobody trusted.
+- The Devices page says that it reports the name and number of a trusted device and looks different.
+- The activity log gets a line of the kind "lookalike", with an event number of its own, and the notifier shows it.
+
+A real device can change its look as well: after a firmware update, or when a second unit of a model comes from a later production run. Press <kbd>Trust device</kbd> or <kbd>Trust model</kbd> on it again, and the entry keeps both looks.
+
+An entry made by an earlier version of LOTUS gets its fingerprint the first time its device is seen after the update. An entry typed in by hand and an entry for a whole vendor have none.
+
+### While the PC is locked
+
+Windows installs and starts a USB device that is plugged in while the screen is locked. A device that poses as a network adapter gets a network connection on a locked PC, and published attacks have used that to collect credentials. A device that poses as a keyboard can wait until you are back.
+
+With "Hold new devices while this PC is locked" ticked, a device that is plugged in while the screen is locked, or while nobody is signed in, is switched off. It stays off after you unlock. To let it work, trust it, or unplug it and plug it in again while you are at the PC. The Devices page shows it as WAITING.
+
+- A device on the trusted list is not held.
+- What was connected before the screen was locked is not held, also when Windows reports it again after sleep.
+- A session over Remote Desktop does not count as someone being at the PC.
+- If the PC has no working keyboard or mouse at all for 15 seconds, one waiting keyboard or mouse is let in and marked NOT APPROVED, as under Approve new, so that you can type your password.
+
+### The policy as a file
+
+On the Trusted page, <kbd>Export</kbd> writes the policy and the trusted list to one file, and <kbd>Import</kbd> puts such a file in force. Use it to set up a second computer the same way, or keep the file as a copy.
+
+<p align="center">
+  <img src="docs/images/export.png" width="100%" alt="The export dialog on the Trusted page: a field for the passphrase, a second field for the same passphrase again, and the buttons Cancel and Export.">
+</p>
+
+The file is encrypted with a passphrase you choose when you export, at least 8 characters long. LOTUS does not keep the passphrase, and the file cannot be opened without it. A file that was changed after LOTUS wrote it is refused.
+
+Before an import changes anything, LOTUS lists what it would do on this computer and which connected devices it would switch off. The keyboards and mice that work right now are put on the trusted list unless you untick that, because a policy from another computer knows nothing about the keyboard on this one. You can also take the trusted list alone and leave the switches as they are.
+
+An entry for a device without a serial number names a USB port of the computer it was made on. It comes along in the file and matches nothing on another computer.
+
+For scripts, `LotusGuard.exe --export <file>` and `LotusGuard.exe --import <file>` do the same from an administrator command prompt, and `lotus export` and `lotus import` on Linux. The file is the same on both systems.
 
 <img src="docs/assets/divider.svg" width="100%" alt="">
 
@@ -188,7 +240,7 @@ Sometimes Windows refuses to stop a device because a program has it open, typica
 
 LOTUS keeps a ledger of every device it switched off and only ever re-enables devices on that ledger. A device you disabled yourself in Device Manager stays disabled.
 
-A trusted device is remembered together with what it does. If a trusted headset comes back presenting a keyboard or a disk as well, it is no longer treated as trusted.
+A trusted device is remembered together with what it does. If a trusted headset comes back presenting a keyboard or a disk as well, it is no longer treated as trusted. It is also remembered by what it looks like, so a device that copies its vendor ID, product ID and serial number and nothing else is not treated as trusted either.
 
 Read-only mode works differently. It sets the "Removable Storage Access" policy that is built into Windows, so the storage stack itself refuses the write. LOTUS restarts connected drives for a moment so the change reaches them.
 
@@ -196,10 +248,16 @@ The full description is in [docs/how-it-works.md](docs/how-it-works.md).
 
 ## Limits
 
-- Trust is based on what a device reports about itself. A device built to copy the vendor, product, serial number and functions of a trusted device is treated as that device.
+- Trust is based on what a device reports about itself. LOTUS compares more of that than the vendor ID, product ID and serial number, but a device built to copy everything a trusted device reports, down to the version of the product and the build of its input functions, is treated as that device.
+- The fingerprint leaves out what depends on the port a device is in. For a device that is not an input device it therefore holds little beyond the version of the product and the kinds of function. If a trusted device still shows up as changed in another port, trusting it again there adds the second look to its entry.
+- Windows does not always let LOTUS read a device's descriptors back. A device whose descriptors could not be read is judged by vendor ID, product ID, serial number and functions alone.
+- An entry from an earlier version gets its fingerprint from whatever device carries its IDs when LOTUS first sees it after the update.
 - With keyboards and mice set to Always work, which is how LOTUS starts, any device that is only a keyboard or mouse works, including one that types on its own. Approve new stops that.
 - Under Approve new, a computer that has no working keyboard or mouse at all lets one waiting input device in after 15 seconds. On a computer that normally runs without any, such as a server or a kiosk, that is the first one anyone plugs in. Use Trusted only there.
-- When LOTUS puts your connected keyboard on the trusted list for you and the keyboard has no serial number, it trusts the model, because such a keyboard has a different identity in every port. A device built to report the same vendor and product ID is then treated as that keyboard.
+- When LOTUS puts your connected keyboard on the trusted list for you and the keyboard has no serial number, it trusts the model, because such a keyboard has a different identity in every port. Every unit of that model that looks the same is then treated as that keyboard.
+- "Hold new devices while this PC is locked" covers devices that arrive while the screen is locked or nobody is signed in. A device that is plugged in while you are at the PC is not held, whatever it does later. On a computer nobody signs in to, such as a server, every new device waits until it is trusted.
+- A device that is held runs for a few milliseconds before LOTUS has it switched off, like any blocked device this PC has never seen.
+- A policy file is as safe as its passphrase. Someone who has the file and can guess the passphrase can read the policy and the trusted list.
 - With "Refuse new devices before they start" off, which is how LOTUS starts, or on a Windows older than Windows 10 21H2, a blocked device this PC has never seen runs for a few milliseconds before LOTUS has it switched off.
 - A trust entry for a whole vendor, or one typed in by hand, is not tied to what the device does. Any device that reports that vendor, model or path is let in.
 - Windows reads the descriptors of every device that is plugged in, blocked or not. A device built to attack the Windows USB drivers through its descriptors is not stopped by LOTUS.
@@ -253,7 +311,7 @@ powershell -ExecutionPolicy Bypass -File LOTUS\build.ps1
 
 The result is `dist\LOTUS-Setup.exe`. The script builds the app and the service, runs the unit tests, packs both into the setup program and prints its SHA-256 hash.
 
-The Linux version is built on Linux with `./build-linux.sh`, which writes `dist/lotus-<version>-linux-x64.tar.gz`.
+The Linux version is built on Linux with `./build-linux.sh`, which writes `dist/lotus-<version>-linux-x64.tar.gz` and, where `dpkg-deb` is installed, `dist/lotus-usb_<version>_amd64.deb`.
 
 | Folder | Contents |
 | --- | --- |
@@ -262,23 +320,24 @@ The Linux version is built on Linux with `./build-linux.sh`, which writes `dist/
 | `src/Lotus.App` | `LOTUS.exe`, the app and the notifier |
 | `src/Lotus.Setup` | `LOTUS-Setup.exe`, the installer and uninstaller |
 | `src/Lotus.Linux` | `lotus`, the Linux daemon and command |
-| `packaging/linux` | The systemd service and the install and uninstall scripts |
+| `packaging/linux` | The systemd service, the install and uninstall scripts, and the Debian package |
+| `packaging/winget` | The manifest for the Windows Package Manager and the script that writes it for a release |
 | `tests/Lotus.Tests` | Unit tests for the engine, the enforcement loop, the encrypted store, strict mode and the control pipe |
 | `tests/Lotus.Linux.Tests` | The same tests against the Linux build, and tests for the Linux parts |
 | `tests/Lotus.Fuzz` | A fuzzer that feeds the parsers broken input and checks what must hold whatever comes in |
 | `tests/Lotus.Probe` | A small developer tool that runs single device calls, used by the hardware scripts |
 | `tests/hardware` | Scripts that test device control and a full install on real Windows hardware |
-| `tests/linux` | A script that tests a full install on a real Linux kernel in a virtual machine |
+| `tests/linux` | Scripts that test a full install, and the life of the Debian package, on a real Linux kernel in a virtual machine |
 
 ## Tests
 
 `dotnet test tests\Lotus.Tests` runs the unit tests. They cover the policy engine, the encrypted store and strict mode, and they run the real service loop against a simulated USB bus and talk to it over a real pipe.
 
-The scripts in `tests\hardware` need an administrator prompt and real devices. `e2e-install.ps1` updates whatever LOTUS is installed, also from 1.0 and 1.1, installs fresh, and then checks on real hardware that one chosen device is blocked and released, that Windows refuses a blocked device it has never seen and lets an allowed one in, that a blocked device stays off when it is plugged in again, that nothing in the store can be read, that the service resists being stopped, and that a changed policy store is put back. It ends by removing LOTUS and checking that nothing is left. Read the comments at the top of each script before running it.
+The scripts in `tests\hardware` need an administrator prompt and real devices. `e2e-install.ps1` updates whatever LOTUS is installed, also from 1.0 and 1.1, installs fresh, and then checks on real hardware that one chosen device is blocked and released, that Windows refuses a blocked device it has never seen and lets an allowed one in, that a blocked device stays off when it is plugged in again, that nothing in the store can be read, that the service resists being stopped, and that a changed policy store is put back. It also locks the screen once to check that a device arriving then is held, checks that a device with the IDs of a trusted one and another look waits, writes the policy to a file and reads it back, and leaves the PC without a trusted keyboard or mouse for about twenty seconds to check that one is let in. It ends by removing LOTUS and checking that nothing is left. Read the comments at the top of each script before running it.
 
-`dotnet test tests/Lotus.Linux.Tests` runs the shared tests against the Linux build, together with tests for the Linux parts on a made-up device tree. `tests/linux/vm-test.sh` boots Ubuntu under QEMU, installs LOTUS and plugs emulated USB devices in and out. [docs/linux.md](docs/linux.md#how-it-is-tested) lists what it checks.
+`dotnet test tests/Lotus.Linux.Tests` runs the shared tests against the Linux build, together with tests for the Linux parts on a made-up device tree. `tests/linux/vm-test.sh` boots Ubuntu under QEMU, installs LOTUS and plugs emulated USB devices in and out. `tests/linux/deb-test.sh` installs, updates, removes and purges the Debian package in the same kind of machine. [docs/linux.md](docs/linux.md#how-it-is-tested) lists what they check.
 
-`dotnet run -c Release --project tests/Lotus.Fuzz -- --seconds 60` feeds broken input to the places where LOTUS reads bytes it did not write: JSON, the policy, the files of the store, and what a USB device says about itself. It starts from valid samples and changes them at random. It is not guided by code coverage. The build runs it for two minutes on every change.
+`dotnet run -c Release --project tests/Lotus.Fuzz -- --seconds 60` feeds broken input to the places where LOTUS reads bytes it did not write: JSON, the policy, the files of the store, and what a USB device says about itself. That includes the policy file and the bytes the fingerprint is made from. It starts from valid samples and changes them at random. It is not guided by code coverage. The build runs it for two minutes on every change.
 
 Every file the build produces is attested. With the GitHub command line tool, `gh attestation verify LOTUS-Setup.exe --repo MAXIVA11/LOTUS` checks that a download was built by this repository's workflow and from which commit. That holds for releases after 1.5.0.
 

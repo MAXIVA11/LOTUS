@@ -1,0 +1,143 @@
+#!/bin/sh
+# Part of the Debian package. dpkg runs it after the files are in place. It
+# does what install.sh does after copying: it switches the service on, starts
+# the daemon and waits until it answers.
+set -e
+
+say() { printf '  %s\n' "$*"; }
+warn() { printf '  !!  %s\n' "$*" >&2; }
+
+case "$1" in
+    configure|abort-remove) ;;
+    *) exit 0 ;;
+esac
+
+lotus=/usr/bin/lotus
+note=/var/lib/lotus/installing
+
+# preinst leaves the note on an installation. Without it this is an update.
+new=no
+if [ -z "${2:-}" ] || [ -e "$note" ] || [ "$1" = abort-remove ]; then
+    new=yes
+fi
+rm -f "$note"
+
+# LOTUS from the tar.gz archive has its program in /usr/local and its service
+# file in /etc/systemd/system. Both would be found before the ones of this
+# package, so the package takes their place. The policy in /var/lib/lotus is
+# the same for both and stays as it is.
+old_unit=/etc/systemd/system/lotus.service
+old_link=/etc/systemd/system/multi-user.target.wants/lotus.service
+took_over=no
+if grep -qs '^ExecStart=/usr/local/bin/lotus ' "$old_unit"; then
+    rm -f "$old_unit"
+    took_over=yes
+fi
+if [ -e /usr/local/sbin/lotus-uninstall ]; then
+    took_over=yes
+fi
+if [ "$took_over" = yes ]; then
+    if [ -L "$old_link" ] && [ "$(readlink "$old_link")" = "$old_unit" ]; then
+        rm -f "$old_link"
+    fi
+    rm -f /usr/local/bin/lotus /usr/local/bin/lotus.new /usr/local/sbin/lotus-uninstall
+    new=yes
+fi
+
+# Read-only mode writes one rule here. The service may write nowhere else
+# outside its own folders.
+mkdir -p /etc/udev/rules.d
+
+# In a container or a chroot systemd is installed but does not run. The
+# service is still switched on there, so that it starts when the system does.
+running=no
+if command -v systemctl >/dev/null 2>&1; then
+    if [ -d /run/systemd/system ]; then
+        running=yes
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    if [ "$new" = yes ]; then
+        systemctl enable lotus.service >/dev/null 2>&1 ||
+            warn "The LOTUS service could not be set to start with the computer. Try: systemctl enable lotus"
+    fi
+fi
+
+if [ "$running" = no ]; then
+    say "LOTUS is installed. systemd is not running here, so the daemon was not started."
+    exit 0
+fi
+
+if [ "$new" = no ] && ! systemctl is-active --quiet lotus.service; then
+    say "LOTUS is updated. The daemon was not running and was left that way."
+    exit 0
+fi
+
+# deb-systemd-invoke asks policy-rc.d first, which is how an image builder
+# says that packages must not start services.
+restart() {
+    if command -v deb-systemd-invoke >/dev/null 2>&1; then
+        deb-systemd-invoke restart lotus.service >/dev/null 2>&1 || true
+    else
+        systemctl restart lotus.service >/dev/null 2>&1 || true
+    fi
+}
+
+answers() {
+    case "$(systemctl is-active lotus.service 2>/dev/null || true)" in
+        active|activating|reloading) ;;
+        *) return 1 ;;
+    esac
+    tries=0
+    while [ "$tries" -lt 30 ]; do
+        if "$lotus" version >/dev/null 2>&1 && "$lotus" status >/dev/null 2>&1; then
+            return 0
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+    return 1
+}
+
+# A problem with the daemon is reported and does not fail the installation:
+# a package that is half set up would stand in the way of every later apt run.
+not_running() {
+    warn "LOTUS is installed, but its daemon is not running."
+    warn "Start it with: systemctl start lotus    If it does not stay up, look at: journalctl -u lotus"
+    exit 0
+}
+
+# The policy stays in force across the restart: stopping the daemon opens nothing.
+restart
+answers || not_running
+
+# A policy store that was damaged or removed locks LOTUS down. Installing the
+# package again is the way out: it leaves a note that only root can leave, and
+# the daemon starts again with an empty policy, disarmed.
+reset=no
+if "$lotus" locked >/dev/null 2>&1; then
+    : > /var/lib/lotus/reset.request
+    chmod 0600 /var/lib/lotus/reset.request
+    restart
+    answers || not_running
+    say "The policy store was damaged, so LOTUS was reset. It is disarmed and trusts no device."
+    reset=yes
+fi
+
+version=$("$lotus" version 2>/dev/null | sed 's/^LOTUS //')
+if [ "$reset" = yes ]; then
+    say "LOTUS $version is installed."
+elif [ "$took_over" = yes ]; then
+    say "LOTUS $version is installed. It replaces the copy that was installed from the tar.gz archive."
+    say "Your policy is unchanged. Updates and removal go through apt from now on."
+elif [ "$new" = no ]; then
+    say "LOTUS $version is installed. Your policy is unchanged."
+else
+    say "LOTUS $version is installed. It is disarmed, so nothing is blocked yet."
+    say "See what is connected:   sudo lotus devices"
+    say "Trust what is connected: sudo lotus trust connected"
+    say "Choose the rules:        sudo lotus storage block"
+    say "Then start enforcing:    sudo lotus arm"
+fi
+say "Remove it again with:    sudo apt remove lotus-usb"
+say "LOTUS comes as it is, without warranty. You use it at your own risk."
+exit 0

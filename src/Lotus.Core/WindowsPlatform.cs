@@ -93,6 +93,11 @@ namespace Lotus.Core
             return WindowsInput.FindBesidesUsb().Count > 0;
         }
 
+        public override SessionState Session()
+        {
+            return WindowsSession.Read();
+        }
+
         public override ISystemLog CreateSystemLog()
         {
             return new WindowsEventLog();

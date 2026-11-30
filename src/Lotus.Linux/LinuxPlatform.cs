@@ -165,6 +165,25 @@ namespace Lotus.Linux
             return LinuxInput.FindBesidesUsb(path).Count > 0;
         }
 
+        /// <summary>Tests put their own answer in, in place of the login manager's.</summary>
+        public Func<SessionState> SessionReader;
+        private SessionState lastSession = SessionState.Unknown;
+        private DateTime lastSessionAt = DateTime.MinValue;
+
+        public override SessionState Session()
+        {
+            if (SessionReader != null) return SessionReader();
+            // The login manager only means something next to the real device tree.
+            if (sysfsRoot != LinuxDeviceBackend.DefaultRoot) return SessionState.Unknown;
+            // Asking means starting a program. The answer is kept for a second, which is
+            // short next to the time it takes to lock a screen and plug something in.
+            DateTime now = DateTime.UtcNow;
+            if (now - lastSessionAt < TimeSpan.FromSeconds(1) && now >= lastSessionAt) return lastSession;
+            lastSession = LinuxSession.Read();
+            lastSessionAt = DateTime.UtcNow;
+            return lastSession;
+        }
+
         public override ISystemLog CreateSystemLog()
         {
             // Only the daemon on the real device tree writes there. Tests and rehearsals do not.

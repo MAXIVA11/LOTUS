@@ -39,6 +39,7 @@ namespace Lotus.Core
         public const int Blocked = 2100;
         public const int Released = 2101;
         public const int InputLetIn = 2102;
+        public const int Lookalike = 2103;
         public const int ReadOnlyOn = 2200;
         public const int ReadOnlyOff = 2201;
         public const int Warning = 3000;
@@ -63,6 +64,7 @@ namespace Lotus.Core
                 case EventTypes.Blocked: return Blocked;
                 case EventTypes.Released: return Released;
                 case EventTypes.InputLetIn: return InputLetIn;
+                case EventTypes.Lookalike: return Lookalike;
                 case EventTypes.ReadOnlyOn: return ReadOnlyOn;
                 case EventTypes.ReadOnlyOff: return ReadOnlyOff;
                 case EventTypes.Warning: return Warning;
@@ -79,6 +81,7 @@ namespace Lotus.Core
             {
                 case EventTypes.Blocked:
                 case EventTypes.InputLetIn:
+                case EventTypes.Lookalike:
                 case EventTypes.Warning:
                 case EventTypes.Security:
                     return EventLevel.Warning;

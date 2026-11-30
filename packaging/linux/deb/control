@@ -1,0 +1,23 @@
+Package: lotus-usb
+Version: @VERSION@
+Architecture: amd64
+Maintainer: MAXIVA11 <MAXIVA11@users.noreply.github.com>
+Installed-Size: @SIZE@
+Depends: libc6 (>= 2.23), libgcc-s1 | libgcc1, libstdc++6 (>= 5.2), zlib1g, libssl3t64 | libssl3 | libssl1.1, systemd, udev
+Section: admin
+Priority: optional
+Homepage: https://github.com/MAXIVA11/LOTUS
+Description: control which USB devices may work on this computer
+ LOTUS decides which USB devices are allowed to work. USB drives, card
+ readers, cameras and phones can be allowed, made read-only or blocked.
+ Every other USB device can be allowed or limited to a list of trusted
+ devices. A blocked device is switched off in the kernel, so no driver
+ is bound to it.
+ .
+ The package holds one program, lotus. systemd runs it as a daemon, and
+ the same program is the command that sets the policy, either through an
+ interface in the terminal or with one command per setting. The policy is
+ kept in an encrypted store that only root can read.
+ .
+ LOTUS works offline. After installation it is disarmed and blocks
+ nothing until a policy is chosen and armed with "lotus arm".

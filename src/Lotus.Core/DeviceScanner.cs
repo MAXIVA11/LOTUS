@@ -19,8 +19,15 @@ namespace Lotus.Core
         // What a device declares about itself does not change while it stays
         // plugged in, so it is read once per connection and remembered.
         private static readonly object CacheGate = new object();
-        private static readonly Dictionary<string, List<string>> DescriptorCache =
-            new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, Described> DescriptorCache =
+            new Dictionary<string, Described>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>What was read from a device's own descriptors.</summary>
+        private sealed class Described
+        {
+            public List<string> Ids;
+            public string Fingerprint;
+        }
 
         /// <summary>Returns every present USB device, including ones that are disabled.</summary>
         public static List<UsbDevice> Scan()
@@ -174,17 +181,22 @@ namespace Lotus.Core
             }
         }
 
-        private static List<string> DescriptorIdsFor(int node, string id)
+        private static Described DescriptorsFor(int node, string id)
         {
             lock (CacheGate)
             {
-                if (DescriptorCache.TryGetValue(id, out List<string> cached)) return cached;
+                if (DescriptorCache.TryGetValue(id, out Described cached)) return cached;
             }
             UsbDescriptorInfo info = UsbDescriptors.Read(node);
             List<string> ids = info?.ToCompatibleIds();
             if (ids == null || ids.Count == 0) return null;
-            lock (CacheGate) DescriptorCache[id] = ids;
-            return ids;
+            var read = new Described { Ids = ids, Fingerprint = info.Fingerprint ?? "" };
+            // Without a fingerprint the answer was incomplete. It is used for now and asked for again next time.
+            if (read.Fingerprint.Length > 0)
+            {
+                lock (CacheGate) DescriptorCache[id] = read;
+            }
+            return read;
         }
 
         /// <summary>
@@ -258,9 +270,11 @@ namespace Lotus.Core
             if (!hub && present) CollectDescendants(node, descendants, 0);
 
             if (hub) ids.Add(@"USB\USB20_HUB");
-            List<string> descriptorIds = hub || !present ? null : DescriptorIdsFor(node, id);
+            Described read = hub || !present ? null : DescriptorsFor(node, id);
+            List<string> descriptorIds = read?.Ids;
             UsbClassifier.Classify(device, className, service, ids, descendants, descriptorIds);
             device.Described = descriptorIds != null;
+            device.Fingerprint = read?.Fingerprint ?? "";
 
             // The device chooses these strings, so they are cleaned before anything else sees them.
             device.Name = TextSafety.Clean(PickName(node, descendants));

@@ -48,6 +48,12 @@ namespace Lotus.Core
             }
 
             status.Decision = PolicyEngine.Evaluate(policy, device, seenFor);
+            // A device that was held while nobody was there stays held until someone decides
+            // about it. The ledger is where that is remembered.
+            if (entry != null && entry.Reason == Reason.HeldWhileLocked && PolicyEngine.CanBeHeld(policy, status.Decision))
+            {
+                status.Decision = PolicyEngine.Held(status.Decision);
+            }
             switch (status.Decision.Verdict)
             {
                 case Verdict.Block:
@@ -118,6 +124,22 @@ namespace Lotus.Core
         private readonly Dictionary<string, LetInState> lettingIn =
             new Dictionary<string, LetInState>(StringComparer.OrdinalIgnoreCase);
         private int pendingNow;
+        /// <summary>
+        /// Set by the service before every look at the devices: nobody is at the
+        /// computer right now, because the screen is locked or nobody is signed in.
+        /// </summary>
+        public bool Away { get; set; }
+        /// <summary>Devices that arrived while nobody was there and have not been decided about yet.</summary>
+        private readonly HashSet<string> arrivedAway = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        /// <summary>
+        /// The devices that were working the last time someone was at the computer,
+        /// each with its look. A computer that wakes from sleep often reports its
+        /// devices as if they had just been plugged in. Those are not new.
+        /// </summary>
+        private readonly Dictionary<string, string> thereBefore =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        /// <summary>Connected devices that were reported as copies of a trusted one. Each is reported once per connection.</summary>
+        private readonly HashSet<string> lookalikes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>Where LOTUS stands with a device it is letting through.</summary>
         private sealed class LetInState
@@ -184,6 +206,17 @@ namespace Lotus.Core
                 Handle(policy, device, now, result);
             }
 
+            if (!Away || firstPass)
+            {
+                // What works now, with someone there to see it, is not new when it shows up again.
+                // At the start the same goes for whatever is connected, whoever is or is not there.
+                thereBefore.Clear();
+                foreach (UsbDevice device in devices)
+                {
+                    if (device.Started && !device.IsOff) thereBefore[device.InstanceId] = device.Fingerprint ?? "";
+                }
+            }
+
             ReleaseAbsent(policy, present, result);
             SyncReadOnly(policy, devices, now);
             SyncGate(policy, result, now);
@@ -201,7 +234,18 @@ namespace Lotus.Core
         {
             TimeSpan seenFor = now - firstSeen[device.InstanceId];
             DeviceStatus status = DeviceView.Resolve(policy, device, ledger, seenFor);
+            HoldIfNobodyIsThere(policy, device, status, seenFor);
             result.Devices.Add(status);
+            if (status.Decision.Lookalike && lookalikes.Add(device.InstanceId))
+            {
+                // Said whether or not a rule stops the device. Someone who trusted a
+                // keyboard wants to know that something else is using its name.
+                Log(EventTypes.Lookalike,
+                    device.Name + " reports the name and number of the trusted entry " + status.Decision.Outgrown.Id +
+                    ", but it does not look like the device that was trusted. A copy made with an attack tool " +
+                    "looks like this. The trust does not count for it.",
+                    device.InstanceId, device.Name);
+            }
             if (status.State == DeviceState.OffElsewhere) return;
 
             LedgerEntry entry = ledger.Get(device.InstanceId);
@@ -237,6 +281,43 @@ namespace Lotus.Core
             {
                 Admit(device, now);
             }
+        }
+
+        /// <summary>
+        /// The rule about a locked computer. A device that arrives while nobody is
+        /// there, and that the policy would let work, is held instead. It stays
+        /// held, also after the screen is unlocked, until someone trusts it or
+        /// plugs it in again while they are there. A device plugged in behind
+        /// someone's back should not start working the moment they sit down.
+        /// </summary>
+        private void HoldIfNobodyIsThere(Policy policy, UsbDevice device, DeviceStatus status, TimeSpan seenFor)
+        {
+            string id = device.InstanceId;
+            if (!policy.Armed || !policy.HoldWhileLocked)
+            {
+                arrivedAway.Remove(id);
+                return;
+            }
+
+            if (status.Decision.Reason == Reason.HeldWhileLocked)
+            {
+                // Held from before. Plugging it in again with someone there ends the hold.
+                if (Away || !arrivedNow.Contains(id)) return;
+                status.Decision = PolicyEngine.Evaluate(policy, device, seenFor);
+                status.State = device.IsOff ? DeviceState.Blocked : DeviceView.StateFor(status.Decision);
+                arrivedAway.Remove(id);
+                return;
+            }
+
+            if (!arrivedAway.Contains(id)) return;
+            // It has not said what it is yet. The question comes up again on the next look.
+            if (status.Decision.Verdict == Verdict.Pending) return;
+            arrivedAway.Remove(id);
+            if (!PolicyEngine.CanBeHeld(policy, status.Decision)) return;
+            if (thereBefore.TryGetValue(id, out string look) && look == (device.Fingerprint ?? "")) return;
+
+            status.Decision = PolicyEngine.Held(status.Decision);
+            status.State = device.IsOff ? DeviceState.Blocked : DeviceState.Blocking;
         }
 
         /// <summary>
@@ -332,6 +413,8 @@ namespace Lotus.Core
                 names.Remove(id);
                 lettingIn.Remove(id);
                 notInstalledBefore.Remove(id);
+                lookalikes.Remove(id);
+                arrivedAway.Remove(id);
                 if (!firstPass)
                 {
                     Log(EventTypes.Removed, (string.IsNullOrEmpty(name) ? "A device" : name) + " was disconnected.",
@@ -352,6 +435,7 @@ namespace Lotus.Core
             firstSeen[device.InstanceId] = firstPass ? now - PolicyEngine.IdentifyGrace : now;
             if (firstPass) return;
             arrivedNow.Add(device.InstanceId);
+            if (Away) arrivedAway.Add(device.InstanceId);
             Log(EventTypes.Connected, name + " was connected.", device.InstanceId, name);
         }
 

@@ -79,7 +79,10 @@ namespace Lotus.App
                     break;
                 case DeviceState.Blocked:
                     stateText = "BLOCKED"; stateKey = "blocked";
-                    if (status.Decision.Reason == Reason.InputWaiting) stateText = "WAITING";
+                    if (status.Decision.Reason == Reason.InputWaiting || status.Decision.Reason == Reason.HeldWhileLocked)
+                    {
+                        stateText = "WAITING";
+                    }
                     if (!status.Decision.IsBlock) why = "The policy allows this device again. It is being switched back on.";
                     break;
                 case DeviceState.Blocking:
@@ -181,6 +184,7 @@ namespace Lotus.App
                 case EventTypes.Blocked: row.TypeText = "BLOCKED"; row.TypeKey = "stop"; break;
                 case EventTypes.Released: row.TypeText = "ALLOWED"; row.TypeKey = "ok"; break;
                 case EventTypes.InputLetIn: row.TypeText = "LET IN"; row.TypeKey = "warn"; break;
+                case EventTypes.Lookalike: row.TypeText = "LOOKALIKE"; row.TypeKey = "stop"; break;
                 case EventTypes.Connected: row.TypeText = "PLUGGED IN"; row.TypeKey = "quiet"; break;
                 case EventTypes.Removed: row.TypeText = "UNPLUGGED"; row.TypeKey = "quiet"; break;
                 case EventTypes.PolicyChanged: row.TypeText = "POLICY"; row.TypeKey = "info"; break;
@@ -235,6 +239,7 @@ namespace Lotus.App
         private bool loaded;
         private bool lockdown;
         private string strictState = "";
+        private string session = "";
         private string policyError;
         private string eventsSignature = "";
         private string trustSignature = "";
@@ -375,6 +380,28 @@ namespace Lotus.App
             set { if (draft.Strict != value) { draft.Strict = value; RaiseDraft(); } }
         }
 
+        public bool DraftHold
+        {
+            get => draft.HoldWhileLocked;
+            set { if (draft.HoldWhileLocked != value) { draft.HoldWhileLocked = value; RaiseDraft(); } }
+        }
+
+        public string HoldHint
+        {
+            get
+            {
+                if (!draft.HoldWhileLocked)
+                {
+                    return "Off: a device plugged in while the screen is locked works like at any other time.";
+                }
+                if (live.Armed && live.HoldWhileLocked && session == "unknown")
+                {
+                    return "Windows does not say whether this PC is locked, so nothing is held right now.";
+                }
+                return "A device plugged in while the screen is locked, or while nobody is signed in, stays off until you trust it or plug it in again. Trusted devices are not held.";
+            }
+        }
+
         /// <summary>There is nothing to refuse unless something is blocked.</summary>
         public bool StrictOptionEnabled => draft.Storage == StorageMode.Block || draft.Pnp == PnpMode.Block ||
                                            draft.ApproveInput;
@@ -490,6 +517,8 @@ namespace Lotus.App
             Raise(nameof(DraftStrict));
             Raise(nameof(StrictOptionEnabled));
             Raise(nameof(StrictHint));
+            Raise(nameof(DraftHold));
+            Raise(nameof(HoldHint));
             Raise(nameof(StorageHint));
             Raise(nameof(PnpHint));
             Raise(nameof(InputHint));
@@ -512,6 +541,7 @@ namespace Lotus.App
             to.AllowInput = from.AllowInput;
             to.ApproveInput = from.ApproveInput;
             to.Strict = from.Strict;
+            to.HoldWhileLocked = from.HoldWhileLocked;
         }
 
         // ---------- snapshot ----------
@@ -526,6 +556,7 @@ namespace Lotus.App
             policyError = snapshot.PolicyError;
             lockdown = snapshot.Lockdown;
             strictState = snapshot.StrictState ?? "";
+            session = snapshot.Session ?? "";
             lastDevices = snapshot.Devices;
 
             // Follow the saved policy unless the user is in the middle of editing.
@@ -669,7 +700,8 @@ namespace Lotus.App
                     : "allowed";
                 string pnp = next.Pnp == PnpMode.Block ? "trusted only" : "allowed";
                 confirm.Intro = "LOTUS will be armed.  Removable storage: " + storage + ".  Other USB devices: " +
-                                pnp + "." + (next.ApproveInput ? "  New keyboards and mice wait for approval." : "");
+                                pnp + "." + (next.ApproveInput ? "  New keyboards and mice wait for approval." : "") +
+                                (next.HoldWhileLocked ? "  New devices wait while this PC is locked." : "");
             }
 
             foreach (DeviceStatus status in lastDevices)
@@ -825,6 +857,62 @@ namespace Lotus.App
                 ConfirmText = "REMOVE",
                 Danger = true
             };
+        }
+
+        // ---------- the policy as a file ----------
+
+        /// <summary>Why the policy cannot be exported or imported right now, or null when it can.</summary>
+        public string WhyNoPolicyFile()
+        {
+            if (lockdown) return "LOTUS is locked down because its policy store was damaged. Run LOTUS-Setup again to reset it.";
+            if (policyError != null) return policyError;
+            if (!loaded) return "The policy has not been read yet. Try again in a moment.";
+            return null;
+        }
+
+        /// <summary>The policy in force, for writing it to a file.</summary>
+        public Policy LivePolicy()
+        {
+            return live.Clone();
+        }
+
+        /// <summary>What bringing a policy file in would do on this computer. Nothing is saved yet.</summary>
+        public ImportPlan PlanImport(PolicyFileContent file, bool trustedOnly, bool keepInput)
+        {
+            return PolicyImport.Plan(live, file.Policy, trustedOnly, keepInput, lastDevices.Select(s => s.Device));
+        }
+
+        public ConfirmRequest ConfirmImport(ImportPlan plan, PolicyFileContent file, bool trustedOnly)
+        {
+            var confirm = new ConfirmRequest
+            {
+                Title = "IMPORT POLICY",
+                Intro = string.Join("\n", PolicyImport.Describe(plan, file, trustedOnly)),
+                ConfirmText = plan.Changes ? "IMPORT" : "OK",
+                UntrustedCaption = plan.KeptWorking.Count == 1
+                    ? "Works right now and is put on the trusted list, so it keeps working:"
+                    : "Work right now and are put on the trusted list, so they keep working:",
+                OffCaption = "Switched off right away:",
+                OnCaption = "Switched back on:"
+            };
+            if (!plan.Changes) return confirm;
+
+            foreach (TrustEntry entry in plan.KeptWorking) confirm.Untrusted.Add(entry.Name);
+            foreach (UsbDevice device in plan.SwitchedOff) confirm.Off.Add(device.Name);
+            foreach (DeviceStatus status in lastDevices)
+            {
+                if (status.State == DeviceState.Blocked &&
+                    !PolicyEngine.Evaluate(plan.Next, status.Device, TimeSpan.MaxValue).IsBlock)
+                {
+                    confirm.On.Add(status.Device.Name);
+                }
+            }
+            if (plan.SwitchedOff.Any(d => (d.Kinds & DeviceKinds.Input) != 0))
+            {
+                confirm.Warning = "A keyboard or mouse is among the devices that are switched off. Make sure another one keeps working, or you may lock yourself out.";
+            }
+            confirm.Danger = plan.SwitchedOff.Count > 0;
+            return confirm;
         }
 
         public IEnumerable<TrustEntry> TrustEntriesFor(DeviceRow row)
