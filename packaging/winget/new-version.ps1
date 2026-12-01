@@ -27,8 +27,11 @@ param(
     [string]$Version,
     [Parameter(Mandatory = $true)][string]$Installer,
     [string]$ReleaseDate = (Get-Date -Format 'yyyy-MM-dd'),
-    [string]$OutputRoot = (Join-Path $PSScriptRoot 'manifests')
+    [string]$OutputRoot = ''
 )
+
+# Windows PowerShell 5.1 does not know $PSScriptRoot yet where the parameters get their defaults.
+if (-not $OutputRoot) { $OutputRoot = Join-Path $PSScriptRoot 'manifests' }
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest

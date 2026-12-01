@@ -23,9 +23,10 @@
 #   - trust that ends by itself, and the copy of the log in the Windows event log
 #   - new keyboards and mice waiting for approval, on a target that is an input device
 #   - a device that shows up while the screen is locked is held, and stays held
-#     after the screen is unlocked. THE TEST LOCKS THE SCREEN ONCE, about a
-#     minute in. About a minute later it beeps three times, and then waits up
-#     to five minutes for someone to unlock it
+#     after the screen is unlocked. THE TEST LOCKS THE SCREEN ONCE, about four
+#     minutes in. About a minute later it beeps three times, and then waits up
+#     to five minutes for someone to unlock it. tests\hardware\probe-hold.ps1
+#     checks this part alone, in about two minutes
 #   - a device that reports the name and number of a trusted one and looks
 #     different waits, and is reported under its own event number
 #   - the policy written to an encrypted file and read back from the command line
@@ -700,17 +701,30 @@ try {
     Find-Again $Target
     Check 'a device that shows up with someone at the screen works' (Wait-Until { $d = Get-Device $Target; $null -ne $d -and $d.problem -eq 0 -and $d.state -eq 'Allowed' } 25) "state=$((Get-Device $Target).state)"
 
-    # The target goes away before the screen is locked. What is connected when the
-    # screen is locked is not new when it shows up again, and is not held.
+    # The rule is off when the screen locks, to see first what Windows does by itself.
+    # The target goes away before that: what is connected when someone is last at the
+    # screen is not new when it shows up again, and is not held.
+    $ruleOff = $hold.Clone()
+    $ruleOff.HoldWhileLocked = $false
+    $reply = Send-Policy $ruleOff
     $null = Forget-Device $Target
     Start-Sleep -Seconds 5
-    $t0 = Get-Date
     Say '   locking the screen'
     Start-Process rundll32.exe -ArgumentList 'user32.dll,LockWorkStation' -Wait
     $lockSeen = Wait-Until { [string][Lotus.Core.WindowsSession]::Read() -eq 'Away' } 15
-    Check 'Windows reports the locked screen, and LOTUS reads it as nobody being there' $lockSeen "read=$([Lotus.Core.WindowsSession]::Read())"
+    Check 'Windows reports the locked screen, and LOTUS reads it as nobody being there' ($reply.Ok -and $lockSeen) "read=$([Lotus.Core.WindowsSession]::Read())"
     if ($lockSeen) {
-        Check 'the service says nobody is there' (Wait-Until { (Get-Session) -eq 'away' } 10) "session=$(Get-Session)"
+        Start-Process pnputil.exe -ArgumentList '/scan-devices' -WindowStyle Hidden
+        $ranLocked = Wait-Until { $d = Get-Device $Target; $null -ne $d -and $d.problem -eq 0 -and $d.started } 25
+        $stillLocked = [string][Lotus.Core.WindowsSession]::Read() -eq 'Away'
+        Say "   without the rule, Windows $(if ($ranLocked) { 'installed and started' } else { 'did not start' }) a device it found behind the locked screen (the screen was $(if ($stillLocked) { 'still locked' } else { 'no longer locked, so this says nothing' }))"
+
+        # Now with the rule. The target goes away once more, so that it is new when it comes back.
+        $null = Forget-Device $Target
+        Start-Sleep -Seconds 5
+        $t0 = Get-Date
+        $reply = Send-Policy $hold
+        Check 'with the rule on, the service says nobody is there' ($reply.Ok -and (Wait-Until { (Get-Session) -eq 'away' } 10)) "session=$(Get-Session)"
         Start-Process pnputil.exe -ArgumentList '/scan-devices' -WindowStyle Hidden
         $held = Wait-Until { (Get-Device $Target).state -eq 'Blocked' } 25
         $d = Get-Device $Target
@@ -725,25 +739,6 @@ try {
         $letIn = @((Get-Policy).Trusted | Where-Object { $_.LetIn }).Count
         Check 'with the keyboard and mouse of this PC working, it is not let in' ((Get-Device $Target).state -eq 'Blocked' -and $letIn -eq 0) "state=$((Get-Device $Target).state) let in=$letIn"
 
-        # For the record: what Windows does by itself with a new device behind the locked screen.
-        $ruleOff = $hold.Clone()
-        $ruleOff.HoldWhileLocked = $false
-        $reply = Send-Policy $ruleOff
-        Check 'with the rule switched off, the held device works again' ($reply.Ok -and (Wait-Until { $d = Get-Device $Target; $d.problem -eq 0 -and $d.state -eq 'Allowed' } 25)) "state=$((Get-Device $Target).state)"
-        Find-Again $Target
-        $ranLocked = Wait-Until { $d = Get-Device $Target; $null -ne $d -and $d.problem -eq 0 -and $d.started } 25
-        $stillLocked = [string][Lotus.Core.WindowsSession]::Read() -eq 'Away'
-        Say "   without the rule, Windows $(if ($ranLocked) { 'installed and started' } else { 'did not start' }) a device it found behind the locked screen (the screen was $(if ($stillLocked) { 'still locked' } else { 'no longer locked, so this says nothing' }))"
-        # The rule comes back, and the device shows up once more, so that it is held when the screen is unlocked.
-        $reply = Send-Policy $hold
-        $null = Forget-Device $Target
-        Start-Sleep -Seconds 4
-        $stillLocked = [string][Lotus.Core.WindowsSession]::Read() -eq 'Away'
-        Start-Process pnputil.exe -ArgumentList '/scan-devices' -WindowStyle Hidden
-        $heldAgain = Wait-Until { (Get-Device $Target).state -eq 'Blocked' } 25
-        if ($stillLocked) { Check 'with the rule back on, it is held again' ($reply.Ok -and $heldAgain) "state=$((Get-Device $Target).state)" }
-        else { Say '   the screen was unlocked before this point, so the second hold was not checked' }
-
         # Three beeps: the screen may be unlocked now.
         foreach ($n in 1..3) { try { [Console]::Beep(880, 300) } catch { }; Start-Sleep -Milliseconds 200 }
         Say '   waiting for someone to unlock the screen, for five minutes at most'
@@ -752,7 +747,7 @@ try {
         if ($unlocked) {
             Start-Sleep -Seconds 6
             $d = Get-Device $Target
-            if ($heldAgain) { Check 'unlocking does not switch the device on' ($d.state -eq 'Blocked' -and (Get-Session) -eq 'present') "state=$($d.state) session=$(Get-Session)" }
+            Check 'unlocking does not switch the device on' ($d.state -eq 'Blocked' -and (Get-Session) -eq 'present') "state=$($d.state) session=$(Get-Session)"
             Find-Again $Target
             Check 'found again with someone at the screen, it works' (Wait-Until { $d = Get-Device $Target; $null -ne $d -and $d.problem -eq 0 -and $d.state -eq 'Allowed' } 25) "state=$((Get-Device $Target).state) problem=$((Get-Device $Target).problem)"
         }
@@ -767,6 +762,7 @@ try {
     # ---------- E. tampering ----------
     Section 'E. killing the service'
     $before = (Get-ServiceInfo).ProcessId
+    $blocksBeforeKill = Count-Events 'blocked' $Target
     $killed = $true; try { Stop-Process -Id $before -Force -ErrorAction Stop } catch { $killed = $false; Say "   could not kill it: $($_.Exception.Message)" }
     if ($killed) {
         $back = Wait-Until { $s = Get-ServiceInfo; $s.State -eq 'Running' -and $s.ProcessId -ne 0 -and $s.ProcessId -ne $before } 30
@@ -774,7 +770,7 @@ try {
         Check 'the target stayed blocked meanwhile' ((Get-PnpDevice -InstanceId $Target).Status -ne 'OK')
         Check 'the Windows restrictions stayed in force meanwhile' (Test-Gate)
         Check 'the policy is still armed after the restart' (Wait-Until { (Get-Status).Armed } 15)
-        Check 'it was not blocked a second time' ((Count-Events 'blocked' $Target) -eq 1)
+        Check 'it was not blocked a second time' ((Count-Events 'blocked' $Target) -eq $blocksBeforeKill) "before=$blocksBeforeKill after=$(Count-Events 'blocked' $Target)"
     }
     else { Say '   skipped: this session may not end the service process' }
 

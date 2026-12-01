@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
+
+PackageIdentifier: MAXIVA11.LOTUS
+PackageVersion: 1.8.0
+MinimumOSVersion: 10.0.14393.0
+InstallerType: exe
+Scope: machine
+InstallModes:
+- interactive
+- silent
+InstallerSwitches:
+  Silent: /quiet
+  SilentWithProgress: /quiet
+UpgradeBehavior: install
+ProductCode: LOTUS
+ReleaseDate: 2026-12-01
+AppsAndFeaturesEntries:
+- DisplayName: LOTUS
+  Publisher: LOTUS project
+  DisplayVersion: 1.8.0
+  ProductCode: LOTUS
+ElevationRequirement: elevationRequired
+InstallationMetadata:
+  DefaultInstallLocation: '%ProgramFiles%\LOTUS'
+Installers:
+- Architecture: neutral
+  InstallerUrl: https://github.com/MAXIVA11/LOTUS/releases/download/v1.8.0/LOTUS-Setup.exe
+  InstallerSha256: 851D54E72AE8CA8A9C628F8D36E7993B54C0F545D0C27C215AED52DCDB99F4DD
+ManifestType: installer
+ManifestVersion: 1.28.0
